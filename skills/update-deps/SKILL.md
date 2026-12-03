@@ -233,7 +233,7 @@ Update dependencies for the project in the current working directory based on op
 
 8. **Ask the user** if they would like to open a pull request for these changes.
 
-   - **Patch/minor branch (multiple PRs)** — use the `pr-create` skill. The PR title must be **"Dependency Updates"** (always, regardless of what was updated). The body should include:
+   - **Patch/minor branch (multiple PRs)** — use the `pr-create` skill. It opens the PR as a draft; tell the user so. The PR title must be **"Dependency Updates"** (always, regardless of what was updated). The body should include:
      - The full list of dependency updates (package name, old version → new version, Dependabot PR reference)
      - Any other commits on the branch that are unrelated to dependency updates, listed separately so reviewers are aware of them
 
