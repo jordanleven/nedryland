@@ -20,8 +20,10 @@ steps 1–6 are ticked, the PR stays a draft.
 
 - [ ] **1. Draft.** The implementer pushes its branch with a refspec and
       opens the PR with `gh pr create --draft --head <branch>` (`--head`
-      is required from a detached worktree). The PR body opens with a
-      **How to review** section (see "Writing agent briefs"). Implementers **never** mark a PR
+      is required from a detached worktree). Titles and bodies follow
+      the `pr-create` skill if it's installed: Title Case with no type
+      prefix, and a short body with a **How to review** section near the
+      top (see "Writing agent briefs"). Implementers **never** mark a PR
       ready, even if their brief or their checks say it's done. After
       every PR an agent opens, check `gh pr view <pr> --json isDraft`
       yourself, and move it back with `gh pr ready <pr> --undo` if needed.
@@ -29,9 +31,12 @@ steps 1–6 are ticked, the PR stays a draft.
       agents (never reuse a reviewer, so each review is independent), each
       running the review skill (`/code-review`, or whichever review skill
       is installed; say which one you used).
-      - The review skill reviews the directory it runs in, so give each
-        reviewer a detached worktree at the PR's head. The reviewer agent
-        removes that worktree when it's done.
+      - The review skill reviews the directory it runs in, so each
+        reviewer creates its own detached worktree at the PR's head
+        (`<scratch>/pr-<n>-review-<x>`), locks it while working, and
+        unlocks and removes it when done.
+      - On a re-review, list the findings the user already waived in the
+        brief, so reviewers don't count them again.
       - Reviewers never change the PR: no edits, commits, pushes or
         GitHub comments. They report the full 40-character SHA they
         reviewed.
@@ -57,17 +62,20 @@ steps 1–6 are ticked, the PR stays a draft.
       two rows with the verdict `waived`, under distinct names
       (`waiver-1`, `waiver-2`).
 - [ ] **6. CI green** on the current head, or the repo runs no checks at
-      all. `pr-status.sh` shows `waiting` when the repo has workflows but
-      the head has no checks yet; that isn't green. Investigate any
-      failure at the root (see "Failing CI").
+      all. `pr-status.sh` shows `waiting` for the first 10 minutes after
+      a push when the repo has workflows but the head has no checks yet;
+      that isn't green. After that, `-` means no workflow ran for this PR
+      (e.g. paths filters); confirm with `gh run list --commit <sha>`
+      before treating it as green. Investigate any failure at the root
+      (see "Failing CI").
 - [ ] **7. Ready.** Only now, and only you (the lead), run
       `gh pr ready <pr>`. Check `pr-status.sh` first: the row must show
       `pass` (or `-` in a repo with no CI), at least `2/2`, and no flag.
 - [ ] **8. The user merges.** Never merge yourself.
 - [ ] **9. Clean up after merge or close.** Send a `housekeeper` agent
-      to stop that PR's dev servers and remove its worktrees (the agents
-      that started them have usually finished). Merged PRs' servers don't
-      linger. See "Cleanup".
+      to stop that PR's dev server and remove its `pr-<n>-*` worktrees
+      (the agents that started them have usually finished). Merged PRs'
+      servers don't linger. See "Cleanup".
 
 **Already-ready PRs that skipped the gate.** If your own agents opened
 them, move them back to draft with `gh pr ready <pr> --undo` until they've
@@ -120,7 +128,8 @@ head, and flags any ready PR that hasn't cleared the gate. The flag also
 shows on the user's and bots' PRs; for those it's information, not a
 reason to move them.
 `pr-status.sh show <pr>` lists every logged review with its verdict. Run
-it before answering "what can I review?" and before every `gh pr ready`.
+`pr-status.sh` before answering "what can I review?" and before every
+`gh pr ready`.
 
 ## Bootstrap the project
 
@@ -178,16 +187,23 @@ Once, before the first brief:
   port, the acceptance checks, commit/push/PR rules (draft only), and
   what to report.
 - **Every PR body has links.** Implementers put a **How to review**
-  section near the top of the PR body with:
+  section near the top of the PR body (or in the template's own test
+  plan section) with:
   - the branch's preview or staging deploy URL, if the project has one;
-  - the local dev server URL;
+  - the local dev server URL, if the project has one;
   - 3–5 numbered things to check, each with the exact page link.
   For projects without pages (libraries, CLIs), the numbered items are
-  the exact commands or steps to try instead.
+  the exact commands or steps to try instead. Never invent a URL. If the
+  `pr-create` skill is installed, point implementers at it rather than
+  restating these rules.
+- **Bring PR bodies up to the template when you touch them.** When a
+  repo adopts a new PR template, don't bulk-rewrite old PR bodies. Any
+  agent that pushes to a PR rewrites its body to the template in the
+  same step, and no PR goes ready without the template filled in.
 - Say **"stop and wait"** explicitly when a step depends on someone else.
 - **Reviewers are read-only toward the PR:** no edits, commits, pushes
-  or GitHub comments. Their only write is creating and removing their own
-  review worktree.
+  or GitHub comments. Their only writes are creating, locking, unlocking
+  and removing their own review worktree.
 - Agents touching the same files run one after another; independent ones
   run in parallel.
 - Agents stop and ask (via you) on judgment calls or out-of-scope changes.
@@ -198,7 +214,9 @@ Once, before the first brief:
 ## Git safety
 
 - **Detached worktrees only** (`git worktree add --detach`), under
-  Claude's scratch directory so `sweep-worktrees.sh` can find them. Push
+  Claude's scratch directory so `sweep-worktrees.sh` can find them, and
+  named for the PR and role (`pr-<n>-impl`, `pr-<n>-review-a`) so they
+  can be found after a merge. Push
   with a refspec so the user can always check out any branch.
 - While an agent works in a worktree, it keeps it locked (`git worktree
   lock --reason "<agent name>" <path>`), and unlocks it before removing
@@ -219,8 +237,10 @@ Once, before the first brief:
 ## Cleanup
 
 - **At task end,** agents stop their own servers and remove their own
-  worktree, unless the user is reviewing that server. Put this in every
-  brief.
+  worktree. The exception is an open PR's dev server: its How to review
+  links point at it, so it keeps running (with its worktree) until the
+  PR merges or closes, and then the housekeeper stops it. Put this in
+  every brief.
 - **When a PR merges or closes,** have its servers stopped and its
   worktrees removed.
 - **Periodic sweep.** Run `sweep-worktrees.sh`. It's a dry run by

@@ -43,8 +43,9 @@ case "${1:-}" in
       *[[:space:]]*|"") echo "reviewer must be one word, like review-7-a" >&2; exit 1 ;;
     esac
     reviewer=$(printf '%s' "$reviewer" | tr '[:upper:]' '[:lower:]')
+    sha=$(printf '%s' "$sha" | tr '[:upper:]' '[:lower:]')
     case "$sha" in
-      *[!0-9a-f]*|"") echo "sha must be a full 40-character commit SHA" >&2; exit 1 ;;
+      *[!0123456789abcdef]*|"") echo "sha must be a full 40-character commit SHA" >&2; exit 1 ;;
     esac
     if [ ${#sha} -ne 40 ]; then
       echo "sha must be a full 40-character commit SHA" >&2
@@ -71,27 +72,30 @@ case "${1:-}" in
     ;;
 esac
 
-# A repo with workflows that shows no checks yet is waiting on CI, not
-# running without it (e.g. right after a push).
-# Checked on the default branch, from the repo root, whatever is checked
-# out here.
+# A PR with no checks in a repo with workflows is `waiting` for 10
+# minutes after its last update (CI may not have registered yet). After
+# that it's `-`: none of the workflows ran for it (e.g. paths filters).
+# Workflows are looked up on the default branch from the repo root,
+# whatever is checked out here.
 has_workflows=""
 main_branch=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null || true)
-for ref in "origin/${main_branch:-main}" "${main_branch:-main}" HEAD; do
-  if git rev-parse -q --verify "$ref:.github/workflows" >/dev/null; then
-    has_workflows=1
+remote=$(git remote | head -n 1)
+for ref in "${remote:-origin}/${main_branch:-main}" "${main_branch:-main}" HEAD; do
+  if git rev-parse -q --verify "$ref^{commit}" >/dev/null; then
+    git rev-parse -q --verify "$ref:.github/workflows" >/dev/null && has_workflows=1
     break
   fi
 done
 
 printf '%-6s %-6s %-8s %-8s %s\n' PR STATE CHECKS REVIEWS TITLE
 gh pr list --state open --limit 1000 \
-  --json number,title,isDraft,headRefOid,statusCheckRollup \
+  --json number,title,isDraft,headRefOid,statusCheckRollup,updatedAt \
   --jq '.[] | [
       .number,
       (if .isDraft then "draft" else "ready" end),
       ([.statusCheckRollup[]? | (.conclusion // .state // "")] as $s
-        | if ($s | length) == 0 then "-"
+        | if ($s | length) == 0 then
+            (if (now - (.updatedAt | fromdateiso8601)) < 600 then "new" else "-" end)
           elif ($s | map(IN("FAILURE","ERROR","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","STALE")) | any) then "fail"
           elif ($s | map(IN("","PENDING","EXPECTED","IN_PROGRESS","QUEUED","WAITING","REQUESTED")) | any) then "running"
           else "pass" end),
@@ -100,7 +104,9 @@ gh pr list --state open --limit 1000 \
     ] | @tsv' |
   sort -n |
   while IFS=$'\t' read -r number state checks head title; do
-    [ "$checks" = "-" ] && [ -n "$has_workflows" ] && checks="waiting"
+    if [ "$checks" = "new" ]; then
+      if [ -n "$has_workflows" ]; then checks="waiting"; else checks="-"; fi
+    fi
     # Each reviewer's latest verdict for this head: "<cleared> <changes>".
     read -r reviews changes < <(read_log | awk -F'\t' -v n="$number" -v h="$head" \
       '$1 == n && $2 == h { last[$3] = $4 }

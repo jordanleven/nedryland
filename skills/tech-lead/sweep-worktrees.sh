@@ -13,7 +13,8 @@
 # Keeps a worktree when it:
 #   - is the main checkout, or lives outside <dir>
 #   - is locked (agents lock the worktree they're working in)
-#   - is missing on disk (reported; run `git worktree prune` yourself)
+#   - is missing on disk (reported; ask the user before running
+#     `git worktree prune`, which acts on every worktree)
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on the head of an open PR
 #   - has commits that no remote branch or merged PR contains
@@ -46,14 +47,17 @@ done
 # and lsof may each report either form.
 # A missing path resolves through its nearest existing parent.
 real_path() {
-  local p=${1%/} rest=""
+  local p=$1 rest=""
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  p=${p%/}
   while [ -n "$p" ] && [ ! -d "$p" ]; do
     rest="/${p##*/}$rest"
     p=${p%/*}
   done
   printf '%s%s' "$(cd "${p:-/}" && pwd -P)" "$rest"
 }
-only="$(real_path "$only")/"
+only="$(real_path "$only")"
+only="${only%/}/"
 
 # `cd && pwd` instead of `--path-format=absolute`, which needs git 2.31+.
 git_common_dir=$(cd "$(git rev-parse --git-common-dir)" && pwd)
@@ -74,6 +78,16 @@ if ! merged_heads=$(gh pr list --state merged --limit 1000 --json headRefOid --j
   exit 1
 fi
 
+# Merged heads this clone has, so commits from before a squash merge or a
+# force push still count as merged.
+local_merged=$(printf '%s\n' $merged_heads | git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }')
+merged_contains() {
+  grep -qx "$1" <<<"$merged_heads" && return 0
+  [ -n "$local_merged" ] || return 1
+  # shellcheck disable=SC2086 # one argument per SHA
+  [ -z "$(git rev-list -n 1 "$1" --not --remotes $local_merged)" ]
+}
+
 # Every process's cwd, once. This shell has one, so an empty list means
 # lsof failed.
 process_cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || true
@@ -92,6 +106,21 @@ has_process() {
       "$path"|"$path"/*) return 0 ;;
     esac
   done <<<"$process_cwds"
+  return 1
+}
+
+# Ignored output dirs show up whole (`!! build/`), so look inside them for
+# env files and keys before calling them disposable.
+has_secrets() {
+  local path=$1 entry dir
+  while IFS= read -r entry; do
+    dir=${entry#!! }
+    case "$dir" in */) ;; *) continue ;; esac
+    case "$dir" in node_modules/|*/node_modules/) continue ;; esac
+    if [ -n "$(find "$path/$dir" \( -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' \) -print 2>/dev/null | head -n 1)" ]; then
+      return 0
+    fi
+  done <<<"$2"
   return 1
 }
 
@@ -123,7 +152,7 @@ check() {
     echo "open PR head"
   elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not --remotes 2>/dev/null); then
     echo "git error"
-  elif [ -n "${unpushed:-}" ] && ! grep -qx "$head" <<<"$merged_heads"; then
+  elif [ -n "${unpushed:-}" ] && ! merged_contains "$head"; then
     echo "unpushed commits"
   # -unormal overrides status.showUntrackedFiles=no, which would hide
   # untracked and ignored files alike.
@@ -134,6 +163,8 @@ check() {
   elif ignored=$(grep '^!! ' <<<"$status" || true) &&
     [ -n "$(grep -vE "$disposable" <<<"$ignored" || true)" ]; then
     echo "ignored files"
+  elif has_secrets "$path" "$ignored"; then
+    echo "secrets in output"
   elif [ -n "$(find "$path" \( -name .git -o -name node_modules -o -name dist -o -name build -o -name target -o -name .venv -o -name .next -o -name .cache \) -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
     echo "recently modified"
   fi
@@ -180,10 +211,14 @@ backup="$git_common_dir/tech-lead/worktrees-$(date -u +%Y%m%dT%H%M%SZ).txt"
 mkdir -p "$(dirname "$backup")"
 git worktree list --porcelain > "$backup"
 echo "Backed up the worktree list to $backup"
-# No --force: git refuses a worktree with changes made since the check.
+# No --force: git refuses tracked and untracked changes. It still deletes
+# ignored files, so check each worktree again right before removing it.
 # No `git worktree prune`: it would act on worktrees outside <dir> too.
 for path in "${stale[@]}"; do
-  if git worktree remove "$path"; then
+  reason=$(check "$path" "$(git -C "$path" rev-parse -q --verify HEAD || true)" 0 "$main_checkout")
+  if [ -n "$reason" ]; then
+    echo "kept $path: $reason since the check"
+  elif git worktree remove "$path"; then
     echo "removed $path"
   else
     echo "couldn't remove $path; left it in place" >&2
