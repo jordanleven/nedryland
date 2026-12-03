@@ -39,6 +39,9 @@ can't tick a box, the PR stays a draft.
       `gh pr ready <pr>`. Check `pr-status.sh` first: the row must show
       `pass` and `2/2`.
 - [ ] **8. The user merges.** Never merge yourself.
+- [ ] **9. Clean up after merge or close.** Stop that PR's dev servers
+      (the agents that started them do it) and remove its worktrees.
+      Merged PRs' servers don't linger. See "Cleanup".
 
 **Already-ready PRs that skipped the gate** go back to draft with
 `gh pr ready <pr> --undo` until they've passed steps 2–6. Tell the user
@@ -146,9 +149,37 @@ Once, before the first brief:
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
   and ask the user to approve it or run `! ssh-add`.
-- Agents remove their worktree when done. Sweep stale ones with the
-  user's OK. Back up refs before deleting branches, and never delete
-  anything with uncommitted or unpushed work.
+- Never delete anything with uncommitted or unpushed work (see
+  "Cleanup").
+
+## Cleanup
+
+- **At task end,** agents stop their own servers and remove their own
+  worktree, unless the user is reviewing that server. Put this in every
+  brief.
+- **When a PR merges or closes,** have its servers stopped and its
+  worktrees removed.
+- **Periodic sweep, with the user's OK.** Run `sweep-worktrees.sh` (in
+  this skill's base directory, from inside the repo). It's a dry run by
+  default and shows keep or remove with a reason for each worktree.
+  - It keeps a worktree with a process running in it, on an open PR's
+    head, with uncommitted work, or modified in the last 30 minutes.
+  - `--apply` backs up `git worktree list --porcelain`, removes the stale
+    ones, and runs `git worktree prune`.
+  - `--only <dir>` limits it to your scratch directory.
+  - Never touch the user's checkout or another tool's worktrees (e.g.
+    Orca's).
+- **Old idle processes:**
+  - Record each one's command line, cwd and start time first.
+  - Skip anything recent or still doing work.
+  - Never stop processes you didn't start without the user's OK.
+- **Merged local branches:**
+  - Back up refs first (`git for-each-ref refs/heads > backup`).
+  - Delete only branches that are provably merged: listed by
+    `git branch --merged <main>`, or whose tip equals (or is an ancestor
+    of) a merged PR's head SHA.
+  - Never delete a branch checked out in a worktree or with an open PR.
+  - List diverged branches for the user instead of deleting them.
 
 ## Shared machine
 
