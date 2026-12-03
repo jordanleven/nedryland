@@ -5,9 +5,11 @@
 # checks, the latest commit and a URL. Inside a git repo it shows the
 # servers running from that repo's worktrees, sorted by PR number, with
 # rows without an open PR last. Outside one it lists every server by
-# port, without the PR columns.
+# port, without the PR columns. On a terminal it fits the screen width:
+# it shortens the commit, folds the URL into a link on the port, drops
+# the commit and then shortens the worktree. --wide keeps every column.
 
-DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color]"
+DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--wide]"
 
 # Prints owner/repo for a GitHub remote URL, either SSH or HTTPS.
 devports_github_repo() {
@@ -35,11 +37,22 @@ devports_git_common_dir() {
   printf "%s" "${common_dir:A}"
 }
 
+# Prints text cut to a width, ending in the ellipsis when it was cut.
+devports_clip() {
+  local text="$1"
+  local -i width=$2
+  local ellipsis="$3"
+
+  (( ${#text} > width )) && text="${text[1,width-${#ellipsis}]}$ellipsis"
+  printf "%s" "$text"
+}
+
 devports_list() {
   emulate -L zsh
 
   local show_pr=1
   local use_color=1
+  local fit=1
   local repo=""
   local repo_common_dir=""
   local main_worktree=""
@@ -58,6 +71,7 @@ devports_list() {
         ;;
       --no-pr) show_pr=0 ;;
       --no-color) use_color=0 ;;
+      --wide) fit=0 ;;
       -h|--help)
         echo "$DEVPORTS_USAGE"
         return 0
@@ -70,6 +84,7 @@ devports_list() {
     shift
   done
   [[ -t 1 && -z $NO_COLOR ]] || use_color=0
+  [[ -t 1 ]] || fit=0
 
   # Inside a repo, only its worktrees' servers are listed, and its origin
   # names the GitHub repo unless -R says otherwise.
@@ -121,16 +136,46 @@ devports_list() {
     done
   fi
 
-  if (( show_pr ))
+  # Off a terminal, or with --wide, every column keeps its full width so
+  # scripts get a stable layout. On one, shrink to the width in order:
+  # shorten the commit to 20, drop the URL (the port links to it instead),
+  # drop the commit, then shorten the worktree. Below, 27, 47 and 22 are
+  # the worktree, commit and URL (at most 21) columns with their spaces.
+  local -i name_width=26 commit_width=46 show_commit=1 show_url=1 cols
+  local -i fixed_width=$(( show_pr ? 35 : 7 ))
+  local ellipsis=""
+  if (( fit ))
   then
-    print -r -- "${c[bold]}$(printf '%-6s %-26s %-12s %-6s %-7s %-46s %s' PORT WORKTREE PR STATUS CHECKS COMMIT URL)${c[reset]}"
-  else
-    print -r -- "${c[bold]}$(printf '%-6s %-26s %-46s %s' PORT WORKTREE COMMIT URL)${c[reset]}"
+    cols=${COLUMNS:-$(tput cols 2>/dev/null)}
+    (( cols > 0 )) || cols=80
+    # Without a UTF-8 locale, … counts as 3 columns; use ... to match.
+    ellipsis="…"
+    (( ${#ellipsis} == 1 )) || ellipsis="..."
+    (( fixed_width + 27 + 47 + 22 > cols )) && commit_width=$(( cols - fixed_width - 27 - 22 - 1 ))
+    if (( commit_width < 20 ))
+    then
+      show_url=0
+      commit_width=$(( cols - fixed_width - 27 - 1 ))
+      (( commit_width > 46 )) && commit_width=46
+    fi
+    if (( commit_width < 20 ))
+    then
+      show_commit=0
+      (( fixed_width + 26 > cols )) && name_width=$(( cols - fixed_width ))
+      (( name_width < 8 )) && name_width=8
+    fi
   fi
+
+  local header
+  header=$(printf "%-6s %-${name_width}s" PORT WORKTREE)
+  (( show_pr )) && header+=$(printf ' %-12s %-6s %-7s' PR STATUS CHECKS)
+  (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
+  (( show_url )) && header+=" URL"
+  print -r -- "${c[bold]}$header${c[reset]}"
 
   local -A seen
   local pid cwd port root name sha subject pr key state checks
-  local pr_col state_col checks_col url row_color
+  local port_col name_col commit_col pr_col state_col checks_col url row_color row
   for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
     cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
@@ -154,9 +199,18 @@ devports_list() {
       (( port > 9999 )) && continue
       url="http://localhost:$port"
 
+      port_col=$(printf '%-6s' $port)
+      # With the URL column gone, the port links to it (OSC 8) instead.
+      (( ! show_url && use_color )) && port_col=$'\e]8;;'"$url"$'\e\\'"$port"$'\e]8;;\e\\'"${port_col#$port}"
+      name_col=$(printf "%-${name_width}s" "$(devports_clip "$name" $name_width "$ellipsis")")
+      commit_col=$(printf "%-${commit_width}s" "$(devports_clip "$subject" $commit_width "$ellipsis")")
+
       if (( ! show_pr ))
       then
-        printf '%06d %05d\t%-6s %-26s %-46s %s\n' 0 $port $port "${name[1,26]}" "${subject[1,46]}" "$url"
+        row="$port_col $name_col"
+        (( show_commit )) && row+=" $commit_col"
+        (( show_url )) && row+=" $url"
+        printf '%06d %05d\t%s\n' 0 $port "$row"
         continue
       fi
 
@@ -190,7 +244,10 @@ devports_list() {
       else
         row_color=${c[dim]}
       fi
-      printf '%06d %05d\t%s%-6s %-26s %s %s %s %-46s %s%s\n' $key $port "$row_color" $port "${name[1,26]}" "$pr_col" "$state_col" "$checks_col" "${subject[1,46]}" "$url" "${row_color:+${c[reset]}}"
+      row="$port_col $name_col $pr_col $state_col $checks_col"
+      (( show_commit )) && row+=" $commit_col"
+      (( show_url )) && row+=" $url"
+      printf '%06d %05d\t%s%s%s\n' $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
     done
   done | sort -k1,1n -k2,2n | cut -f2-
 }
