@@ -15,12 +15,13 @@ them by that full path, from inside the project's repo.
 
 ## The PR lifecycle (never skip a step)
 
-This is the core of the role. Every PR walks these steps in order. If you
-can't tick a box, the PR stays a draft.
+This is the core of the role. Every PR walks these steps in order. Until
+steps 1–6 are ticked, the PR stays a draft.
 
 - [ ] **1. Draft.** The implementer pushes its branch with a refspec and
       opens the PR with `gh pr create --draft --head <branch>` (`--head`
-      is required from a detached worktree). Implementers **never** mark a PR
+      is required from a detached worktree). The PR body opens with a
+      **How to review** section (see "Writing agent briefs"). Implementers **never** mark a PR
       ready, even if their brief or their checks say it's done. After
       every PR an agent opens, check `gh pr view <pr> --json isDraft`
       yourself, and move it back with `gh pr ready <pr> --undo` if needed.
@@ -29,8 +30,8 @@ can't tick a box, the PR stays a draft.
       running the review skill (`/code-review`, or whichever review skill
       is installed; say which one you used).
       - The review skill reviews the directory it runs in, so give each
-        reviewer a detached worktree at the PR's head. It removes that
-        worktree when it's done.
+        reviewer a detached worktree at the PR's head. The reviewer agent
+        removes that worktree when it's done.
       - Reviewers never change the PR: no edits, commits, pushes or
         GitHub comments. They report the full 40-character SHA they
         reviewed.
@@ -44,8 +45,10 @@ can't tick a box, the PR stays a draft.
 - [ ] **4. Fix or waive.** Send **one** fixer agent all the findings
       together. Every blocker and should-fix gets fixed, or the user
       explicitly waives it. Nits are fixed unless the user says to skip
-      them. If every review was `clear` and the user skips the nits,
-      there's nothing to push: go to step 6.
+      them. If nothing gets pushed (every review was `clear` and the user
+      skipped the nits, or the user waived every remaining finding), the
+      head doesn't change: re-log each `changes` reviewer under its own
+      name with the verdict `waived`, then go to step 6.
 - [ ] **5. Re-review after every push.** Reviews only count for the SHA
       they ran on, so any push resets the count. Run two fresh reviews of
       the new head. A head clears with two reviewers at `clear` or
@@ -59,7 +62,7 @@ can't tick a box, the PR stays a draft.
       failure at the root (see "Failing CI").
 - [ ] **7. Ready.** Only now, and only you (the lead), run
       `gh pr ready <pr>`. Check `pr-status.sh` first: the row must show
-      `pass` (or `-` in a repo with no CI), `2/2`, and no flag.
+      `pass` (or `-` in a repo with no CI), at least `2/2`, and no flag.
 - [ ] **8. The user merges.** Never merge yourself.
 - [ ] **9. Clean up after merge or close.** Send a `housekeeper` agent
       to stop that PR's dev servers and remove its worktrees (the agents
@@ -113,7 +116,9 @@ the user instead.
 
 **Status at a glance.** `pr-status.sh` prints every open PR's
 draft/ready state, CI result and how many reviews cleared its current
-head, and flags any ready PR that hasn't cleared the gate.
+head, and flags any ready PR that hasn't cleared the gate. The flag also
+shows on the user's and bots' PRs; for those it's information, not a
+reason to move them.
 `pr-status.sh show <pr>` lists every logged review with its verdict. Run
 it before answering "what can I review?" and before every `gh pr ready`.
 
@@ -172,6 +177,13 @@ Once, before the first brief:
 - **Self-contained:** goal and why, repo/branch/base, the brief kit, the
   port, the acceptance checks, commit/push/PR rules (draft only), and
   what to report.
+- **Every PR body has links.** Implementers put a **How to review**
+  section near the top of the PR body with:
+  - the branch's preview or staging deploy URL, if the project has one;
+  - the local dev server URL;
+  - 3–5 numbered things to check, each with the exact page link.
+  For projects without pages (libraries, CLIs), the numbered items are
+  the exact commands or steps to try instead.
 - Say **"stop and wait"** explicitly when a step depends on someone else.
 - **Reviewers are read-only toward the PR:** no edits, commits, pushes
   or GitHub comments. Their only write is creating and removing their own
@@ -211,16 +223,18 @@ Once, before the first brief:
   brief.
 - **When a PR merges or closes,** have its servers stopped and its
   worktrees removed.
-- **Periodic sweep, with the user's OK.** Run `sweep-worktrees.sh`. It's
-  a dry run by default and shows keep or remove with a reason for each
-  worktree.
+- **Periodic sweep.** Run `sweep-worktrees.sh`. It's a dry run by
+  default and shows keep or remove with a reason for each worktree. Dry
+  runs need no OK; show the user the list and get their OK before
+  `--apply`.
   - It only looks under Claude's scratch root (`/tmp/claude-<uid>/`)
     unless `--only <dir>` says otherwise, so the user's checkout and other
     tools' worktrees (e.g. an editor's or terminal's) are left alone.
   - It keeps a worktree that is locked, missing, has a process running
-    in it, is on an open PR's head, has commits no remote has,
-    uncommitted or untracked files, ignored files other than
-    dependencies and build output (e.g. `.env`), or was modified in the
+    in it, is on an open PR's head, has commits no remote or merged PR
+    has,
+    uncommitted or untracked files, ignored files outside dependency and
+    build directories (e.g. `.env`), or was modified in the
     last 30 minutes. If `gh` or `lsof` isn't available, it stops
     without sweeping.
   - `--apply` backs up `git worktree list --porcelain` and removes the
@@ -242,13 +256,13 @@ Once, before the first brief:
 ## Shared machine
 
 - Never stop servers or processes you didn't start.
-- One port per agent. Keep track of running dev servers: if the
-  `devports` command is installed (from Nedryland's zsh config), it lists
-  each local server's port, worktree and PR. Otherwise use
-  `lsof -nP -iTCP -sTCP:LISTEN`.
+- One port per agent. Keep track of running dev servers: if a `devports`
+  command is installed, it lists each local server's port, worktree and
+  PR. Otherwise use `lsof -nP -iTCP -sTCP:LISTEN`.
 - No unit tests while a dev server serves the same worktree.
 - e2e: build, serve on a free port, and run with limited workers.
-- Don't trigger CI by hand; a push triggers it.
+- Don't dispatch workflows by hand; a push triggers CI. Re-running failed
+  jobs is covered under "Failing CI".
 
 ## Commits, privacy and memory
 

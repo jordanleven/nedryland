@@ -73,11 +73,19 @@ esac
 
 # A repo with workflows that shows no checks yet is waiting on CI, not
 # running without it (e.g. right after a push).
+# Checked on the default branch, from the repo root, whatever is checked
+# out here.
 has_workflows=""
-[ -n "$(git ls-tree -d HEAD .github/workflows 2>/dev/null)" ] && has_workflows=1
+main_branch=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null || true)
+for ref in "origin/${main_branch:-main}" "${main_branch:-main}" HEAD; do
+  if git rev-parse -q --verify "$ref:.github/workflows" >/dev/null; then
+    has_workflows=1
+    break
+  fi
+done
 
 printf '%-6s %-6s %-8s %-8s %s\n' PR STATE CHECKS REVIEWS TITLE
-gh pr list --state open --limit 100 \
+gh pr list --state open --limit 1000 \
   --json number,title,isDraft,headRefOid,statusCheckRollup \
   --jq '.[] | [
       .number,

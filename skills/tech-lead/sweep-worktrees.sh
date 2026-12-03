@@ -16,7 +16,7 @@
 #   - is missing on disk (reported; run `git worktree prune` yourself)
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on the head of an open PR
-#   - has commits that no remote branch contains
+#   - has commits that no remote branch or merged PR contains
 #   - has uncommitted or untracked files
 #   - has ignored files other than dependencies and build output (e.g.
 #     .env files, local databases, keys), since removing a worktree
@@ -44,7 +44,15 @@ done
 
 # Compare real paths: on macOS /tmp is a symlink to /private/tmp, and git
 # and lsof may each report either form.
-real_path() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "${1%/}"; }
+# A missing path resolves through its nearest existing parent.
+real_path() {
+  local p=${1%/} rest=""
+  while [ -n "$p" ] && [ ! -d "$p" ]; do
+    rest="/${p##*/}$rest"
+    p=${p%/*}
+  done
+  printf '%s%s' "$(cd "${p:-/}" && pwd -P)" "$rest"
+}
 only="$(real_path "$only")/"
 
 # `cd && pwd` instead of `--path-format=absolute`, which needs git 2.31+.
@@ -59,9 +67,20 @@ if ! open_heads=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.
   echo "Couldn't list open PRs with gh, so nothing was swept." >&2
   exit 1
 fi
+# Merged PRs' heads count as pushed, even after a squash merge deleted
+# the branch.
+if ! merged_heads=$(gh pr list --state merged --limit 1000 --json headRefOid --jq '.[].headRefOid'); then
+  echo "Couldn't list merged PRs with gh, so nothing was swept." >&2
+  exit 1
+fi
 
-# Every process's cwd, once.
-process_cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)
+# Every process's cwd, once. This shell has one, so an empty list means
+# lsof failed.
+process_cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || true
+if [ -z "$process_cwds" ]; then
+  echo "lsof couldn't list processes, so nothing was swept." >&2
+  exit 1
+fi
 
 # Ignored paths that are safe to lose: dependencies, caches and output.
 disposable='^!! (.*/)?(node_modules|dist|build|out|coverage|\.next|\.nuxt|\.output|\.turbo|\.cache|\.vite|\.parcel-cache|test-results|playwright-report|__pycache__|\.pytest_cache|\.venv|venv|target|\.DS_Store|[^/]*\.log)/?$'
@@ -90,7 +109,7 @@ check() {
   if [ "$path" = "$main_checkout" ]; then
     echo "main checkout"
   elif [ ! -d "$path" ]; then
-    case "$path/" in
+    case "$(real_path "$path")/" in
       "$only"*) echo "missing (prune)" ;;
       *) echo "outside $only" ;;
     esac
@@ -104,17 +123,18 @@ check() {
     echo "open PR head"
   elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not --remotes 2>/dev/null); then
     echo "git error"
-  elif [ -n "${unpushed:-}" ]; then
+  elif [ -n "${unpushed:-}" ] && ! grep -qx "$head" <<<"$merged_heads"; then
     echo "unpushed commits"
-  elif ! status=$(git -C "$path" status --porcelain 2>/dev/null); then
+  # -unormal overrides status.showUntrackedFiles=no, which would hide
+  # untracked and ignored files alike.
+  elif ! status=$(git -C "$path" status --porcelain -unormal --ignored=matching 2>/dev/null); then
     echo "git error"
-  elif [ -n "$status" ]; then
+  elif [ -n "$(grep -v '^!! ' <<<"$status" || true)" ]; then
     echo "uncommitted work"
-  elif ! ignored=$(git -C "$path" status --porcelain --ignored=matching 2>/dev/null | grep '^!! ' || true); then
-    echo "git error"
-  elif [ -n "$(grep -vE "$disposable" <<<"$ignored" || true)" ]; then
+  elif ignored=$(grep '^!! ' <<<"$status" || true) &&
+    [ -n "$(grep -vE "$disposable" <<<"$ignored" || true)" ]; then
     echo "ignored files"
-  elif [ -n "$(find "$path" \( -name node_modules -o -name .git \) -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
+  elif [ -n "$(find "$path" \( -name .git -o -name node_modules -o -name dist -o -name build -o -name target -o -name .venv -o -name .next -o -name .cache \) -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
     echo "recently modified"
   fi
 }
