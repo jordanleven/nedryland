@@ -6,25 +6,29 @@
 #   sweep-worktrees.sh [--apply] [--only <dir>]
 #
 # Only worktrees under <dir> are considered. It defaults to Claude's
-# scratch root (/private/tmp/claude-<uid>/), so the user's checkout and
-# other tools' worktrees (e.g. Orca's) are never touched unless asked.
+# scratch root (/tmp/claude-<uid>/, which is /private/tmp/... on macOS),
+# so the user's checkout and other tools' worktrees are never touched
+# unless asked.
 #
 # Keeps a worktree when it:
 #   - is the main checkout, or lives outside <dir>
-#   - is locked
+#   - is locked (agents lock the worktree they're working in)
+#   - is missing on disk (reported; run `git worktree prune` yourself)
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on the head of an open PR
-#   - has commits that no branch or remote branch contains
-#   - has uncommitted or untracked work (other than build/screenshot output)
-#   - has ignored env files (.env, .env.local, ...)
+#   - has commits that no remote branch contains
+#   - has uncommitted or untracked files
+#   - has ignored files other than dependencies and build output (e.g.
+#     .env files, local databases, keys), since removing a worktree
+#     deletes its ignored files
 #   - was modified in the last 30 minutes (an agent may be mid-task)
 # Everything else is stale. With --apply, the worktree list is backed up
-# first, stale worktrees are removed, and `git worktree prune` runs.
+# first and the stale worktrees are removed.
 set -euo pipefail
 
 usage="usage: sweep-worktrees.sh [--apply] [--only <dir>]"
 apply=0
-only="/private/tmp/claude-$(id -u)/"
+only="/tmp/claude-$(id -u)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) apply=1 ;;
@@ -37,14 +41,21 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# A trailing slash so /tmp/foo doesn't also match /tmp/foobar.
-only="${only%/}/"
+
+# Compare real paths: on macOS /tmp is a symlink to /private/tmp, and git
+# and lsof may each report either form.
+real_path() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "${1%/}"; }
+only="$(real_path "$only")/"
 
 # `cd && pwd` instead of `--path-format=absolute`, which needs git 2.31+.
 git_common_dir=$(cd "$(git rev-parse --git-common-dir)" && pwd)
 
-# Fail closed: without the open PR list, a PR's worktree could look stale.
-if ! open_heads=$(gh pr list --state open --limit 200 --json headRefOid --jq '.[].headRefOid'); then
+# Fail closed: without these, a busy or open-PR worktree could look stale.
+if ! command -v lsof >/dev/null; then
+  echo "lsof isn't available, so nothing was swept." >&2
+  exit 1
+fi
+if ! open_heads=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.[].headRefOid'); then
   echo "Couldn't list open PRs with gh, so nothing was swept." >&2
   exit 1
 fi
@@ -52,8 +63,8 @@ fi
 # Every process's cwd, once.
 process_cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)
 
-ignored_untracked='^\?\? (shots|test-results|playwright-report|\.output|dist|coverage)/'
-env_files='^!! (.*/)?\.env'
+# Ignored paths that are safe to lose: dependencies, caches and output.
+disposable='^!! (.*/)?(node_modules|dist|build|out|coverage|\.next|\.nuxt|\.output|\.turbo|\.cache|\.vite|\.parcel-cache|test-results|playwright-report|__pycache__|\.pytest_cache|\.venv|venv|target|\.DS_Store|[^/]*\.log)/?$'
 
 has_process() {
   local path=$1 cwd
@@ -65,32 +76,51 @@ has_process() {
   return 1
 }
 
+# A linked worktree's .git file points at its admin dir, which holds the
+# `locked` file. (`worktree list --porcelain` only shows locks on git 2.31+.)
+is_locked() {
+  local admin
+  [ -f "$1/.git" ] || return 1
+  admin=$(sed -n 's/^gitdir: //p' "$1/.git")
+  [ -n "$admin" ] && [ -e "$admin/locked" ]
+}
+
 check() {
-  local path=$1 head=$2 locked=$3 main_checkout=$4
+  local path=$1 head=$2 locked=$3 main_checkout=$4 status ignored unpushed
   if [ "$path" = "$main_checkout" ]; then
     echo "main checkout"
-  elif [[ "$path/" != "$only"* ]]; then
-    echo "outside $only"
-  elif [ "$locked" = 1 ]; then
-    echo "locked"
   elif [ ! -d "$path" ]; then
-    echo ""
+    case "$path/" in
+      "$only"*) echo "missing (prune)" ;;
+      *) echo "outside $only" ;;
+    esac
+  elif path=$(real_path "$path") && [[ "$path/" != "$only"* ]]; then
+    echo "outside $only"
+  elif [ "$locked" = 1 ] || is_locked "$path"; then
+    echo "locked"
   elif has_process "$path"; then
     echo "process running"
   elif [ -n "$head" ] && grep -qx "$head" <<<"$open_heads"; then
     echo "open PR head"
-  elif [ -n "$head" ] && [ -z "$(git -C "$path" for-each-ref --contains "$head" refs/heads refs/remotes)" ]; then
+  elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not --remotes 2>/dev/null); then
+    echo "git error"
+  elif [ -n "${unpushed:-}" ]; then
     echo "unpushed commits"
-  elif git -C "$path" status --porcelain | grep -vqE "$ignored_untracked"; then
+  elif ! status=$(git -C "$path" status --porcelain 2>/dev/null); then
+    echo "git error"
+  elif [ -n "$status" ]; then
     echo "uncommitted work"
-  elif git -C "$path" status --porcelain --ignored | grep -qE "$env_files"; then
-    echo "env files"
+  elif ! ignored=$(git -C "$path" status --porcelain --ignored=matching 2>/dev/null | grep '^!! ' || true); then
+    echo "git error"
+  elif [ -n "$(grep -vE "$disposable" <<<"$ignored" || true)" ]; then
+    echo "ignored files"
   elif [ -n "$(find "$path" \( -name node_modules -o -name .git \) -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
     echo "recently modified"
   fi
 }
 
 main_checkout=""
+in_scope=0
 stale=()
 path=""
 head=""
@@ -100,6 +130,10 @@ handle() {
   [ -n "$main_checkout" ] || main_checkout=$path
   local reason
   reason=$(check "$path" "$head" "$locked" "$main_checkout")
+  case "$reason" in
+    "main checkout"|"outside "*) ;;
+    *) in_scope=$((in_scope + 1)) ;;
+  esac
   if [ -n "$reason" ]; then
     printf 'keep    %-20s %s\n' "$reason" "$path"
   else
@@ -117,6 +151,7 @@ while IFS= read -r line; do
   esac
 done < <(git worktree list --porcelain; echo)
 
+[ "$in_scope" -gt 0 ] || echo "No worktrees under $only. Pass --only <dir> to sweep somewhere else."
 echo "${#stale[@]} stale worktree(s)."
 [ "$apply" -eq 1 ] || { echo "Dry run. Re-run with --apply to remove them."; exit 0; }
 [ "${#stale[@]}" -gt 0 ] || exit 0
@@ -126,9 +161,11 @@ mkdir -p "$(dirname "$backup")"
 git worktree list --porcelain > "$backup"
 echo "Backed up the worktree list to $backup"
 # No --force: git refuses a worktree with changes made since the check.
+# No `git worktree prune`: it would act on worktrees outside <dir> too.
 for path in "${stale[@]}"; do
-  if [ -d "$path" ]; then
-    git worktree remove "$path" && echo "removed $path"
+  if git worktree remove "$path"; then
+    echo "removed $path"
+  else
+    echo "couldn't remove $path; left it in place" >&2
   fi
 done
-git worktree prune

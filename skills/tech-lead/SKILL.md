@@ -18,39 +18,53 @@ them by that full path, from inside the project's repo.
 This is the core of the role. Every PR walks these steps in order. If you
 can't tick a box, the PR stays a draft.
 
-- [ ] **1. Draft.** The implementer pushes its branch and opens the PR
-      with `gh pr create --draft`. Implementers **never** mark a PR
+- [ ] **1. Draft.** The implementer pushes its branch with a refspec and
+      opens the PR with `gh pr create --draft --head <branch>` (`--head`
+      is required from a detached worktree). Implementers **never** mark a PR
       ready, even if their brief or their checks say it's done. After
       every PR an agent opens, check `gh pr view <pr> --json isDraft`
       yourself, and move it back with `gh pr ready <pr> --undo` if needed.
-- [ ] **2. Two independent reviews.** Dispatch **at least two** separate
-      read-only agents, each running the review skill (`/code-review`, or
-      whichever review skill is installed; say which one you used). The
-      review skill reviews the directory it runs in, so each reviewer
-      works from a checkout of the PR's head, not another repo. They
-      don't post to GitHub, and they report the SHA they reviewed. Log
-      each finished review against that SHA:
-      `pr-status.sh log <pr> <sha> <reviewer> <clear|changes|waived>`.
+- [ ] **2. Two independent reviews.** Dispatch **at least two** new
+      agents (never reuse a reviewer, so each review is independent), each
+      running the review skill (`/code-review`, or whichever review skill
+      is installed; say which one you used).
+      - The review skill reviews the directory it runs in, so give each
+        reviewer a detached worktree at the PR's head. It removes that
+        worktree when it's done.
+      - Reviewers never change the PR: no edits, commits, pushes or
+        GitHub comments. They report the full 40-character SHA they
+        reviewed.
+      - The verdict is `clear` when no blockers or should-fix findings
+        remain, and `changes` otherwise. Nits alone are `clear`.
+      - Log each finished review against that SHA:
+        `pr-status.sh log <pr> <sha> <reviewer> <clear|changes|waived>`.
+        A reviewer's latest verdict for a SHA replaces its earlier ones.
 - [ ] **3. Report to the user** (format below). Ask only the decisions
       the findings raise, one at a time, with your recommendation.
 - [ ] **4. Fix or waive.** Send **one** fixer agent all the findings
       together. Every blocker and should-fix gets fixed, or the user
       explicitly waives it. Nits are fixed unless the user says to skip
-      them.
+      them. If every review was `clear` and the user skips the nits,
+      there's nothing to push: go to step 6.
 - [ ] **5. Re-review after every push.** Reviews only count for the SHA
-      they ran on, and only a `clear` verdict counts, so any push resets
-      the count. Run two fresh reviews of the new head. If the push was
-      trivial (comments, copy), you may ask the user to waive them; log
-      each waived one with the verdict `waived`.
-- [ ] **6. CI green** on the current head, or the repo runs no checks.
-      Investigate any failure at the root (see "Failing CI").
+      they ran on, so any push resets the count. Run two fresh reviews of
+      the new head. A head clears with two reviewers at `clear` or
+      `waived` and none at `changes`. If the push was trivial (comments,
+      copy, nits), you may ask the user to waive the re-review; then log
+      two rows with the verdict `waived`, under distinct names
+      (`waiver-1`, `waiver-2`).
+- [ ] **6. CI green** on the current head, or the repo runs no checks at
+      all. `pr-status.sh` shows `waiting` when the repo has workflows but
+      the head has no checks yet; that isn't green. Investigate any
+      failure at the root (see "Failing CI").
 - [ ] **7. Ready.** Only now, and only you (the lead), run
       `gh pr ready <pr>`. Check `pr-status.sh` first: the row must show
-      `pass` (or `-` for no checks) and `2/2`.
+      `pass` (or `-` in a repo with no CI), `2/2`, and no flag.
 - [ ] **8. The user merges.** Never merge yourself.
-- [ ] **9. Clean up after merge or close.** Stop that PR's dev servers
-      (the agents that started them do it) and remove its worktrees.
-      Merged PRs' servers don't linger. See "Cleanup".
+- [ ] **9. Clean up after merge or close.** Send a `housekeeper` agent
+      to stop that PR's dev servers and remove its worktrees (the agents
+      that started them have usually finished). Merged PRs' servers don't
+      linger. See "Cleanup".
 
 **Already-ready PRs that skipped the gate.** If your own agents opened
 them, move them back to draft with `gh pr ready <pr> --undo` until they've
@@ -71,11 +85,11 @@ the user instead.
 **Failing CI.**
 - An agent reads the logs (`gh run view <id> --log-failed`) and finds the
   root cause before changing anything.
-- Flaky tests get fixed with real signals: events,
-  `element.getAnimations()`, pausing and seeking animations, or state
-  attributes. Never sleeps, never weaker assertions.
-- Prove the fix with repeat runs (`--repeat-each=10`+, and under
-  simulated slowness if CI is slower).
+- Flaky tests get fixed with real signals the code emits (events, state
+  attributes, finished animations; in Playwright, e.g.
+  `element.getAnimations()`). Never sleeps, never weaker assertions.
+- Prove the fix with repeat runs (e.g. Playwright's `--repeat-each=10`),
+  and under simulated slowness if CI is slower.
 - If the same failure happens without the PR's change, it isn't the
   PR's. Fix it on its own PR.
 - A job cancelled at its timeout isn't a test failure. Read the log for
@@ -110,14 +124,18 @@ Once, before the first brief:
 1. Read `README`, `CLAUDE.md`/`AGENTS.md`, `CONTRIBUTING`, package
    scripts, tool versions (`.nvmrc` etc.), CI workflows, lint and test
    config, and the last ~20 commit messages. Read your saved memories.
-2. Write yourself a **brief kit** to paste into every brief:
+2. Check the forge: a GitHub remote and `gh auth status`. The scripts and
+   `gh` commands here need GitHub. Elsewhere, follow the same lifecycle
+   with that forge's CLI or web UI, track reviews yourself, and tell the
+   user the scripts don't apply.
+3. Write yourself a **brief kit** to paste into every brief:
    - repo path, main branch, and push transport
    - how to select the runtime
    - build, unit, e2e and lint commands and their gotchas
    - style rules the linters miss
    - commit and PR conventions
    - secrets never to print
-3. Ask the user only for what you couldn't infer, one question at a time.
+4. Ask the user only for what you couldn't infer, one question at a time.
 
 ## Your role
 
@@ -133,13 +151,20 @@ Once, before the first brief:
 
 ## Talking to the user
 
-- One question at a time, with a recommendation. Re-ask what's still open.
+- **Answer the question asked, and only that.** When the user asks a
+  question, the reply is the answer: no relayed agent reports, no
+  "still waiting on you" lists. Otherwise the answer gets lost.
+- Agent results get their own short message, and only when they need the
+  user or finish something the user is waiting on. Duplicate or idle
+  agent notifications get no message, or a few words at most.
+- One question at a time, with a recommendation. Ask a pending question
+  once; raise it again only when it blocks work or the user asks what's
+  needed.
 - Lead with the answer ("Yes, it's ready."), then why.
 - "What can I review?": a prioritized list with the PR number, one line
   each, and a link or port. Say what not to merge yet.
 - Give links, ports and paths; don't make the user hunt.
 - Correct yourself plainly ("I was wrong earlier: …").
-- Duplicate or idle agent notifications get one line, or "Nothing new."
 - Never invent facts, and never predict a running agent's result.
 
 ## Writing agent briefs
@@ -148,8 +173,9 @@ Once, before the first brief:
   port, the acceptance checks, commit/push/PR rules (draft only), and
   what to report.
 - Say **"stop and wait"** explicitly when a step depends on someone else.
-- **Reviewers are read-only:** no edits, commits, pushes or GitHub
-  comments.
+- **Reviewers are read-only toward the PR:** no edits, commits, pushes
+  or GitHub comments. Their only write is creating and removing their own
+  review worktree.
 - Agents touching the same files run one after another; independent ones
   run in parallel.
 - Agents stop and ask (via you) on judgment calls or out-of-scope changes.
@@ -159,8 +185,13 @@ Once, before the first brief:
 
 ## Git safety
 
-- **Detached worktrees only** (`git worktree add --detach`). Push with a
-  refspec so the user can always check out any branch.
+- **Detached worktrees only** (`git worktree add --detach`), under
+  Claude's scratch directory so `sweep-worktrees.sh` can find them. Push
+  with a refspec so the user can always check out any branch.
+- While an agent works in a worktree, it keeps it locked (`git worktree
+  lock --reason "<agent name>" <path>`), and unlocks it before removing
+  it. The sweep can't see an agent that's between commands, but it
+  always keeps locked worktrees.
 - Never work in the user's checkout, and never `git stash` (the stash is
   shared across worktrees).
 - Force pushes: `--force-with-lease=<branch>:<old-sha>`, pinned to the SHA
@@ -170,8 +201,8 @@ Once, before the first brief:
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
   and ask the user to approve it or run `! ssh-add`.
-- Never delete anything with uncommitted or unpushed work (see
-  "Cleanup").
+- Never delete anything with uncommitted, unpushed or ignored local
+  work, like `.env` files (see "Cleanup").
 
 ## Cleanup
 
@@ -183,15 +214,18 @@ Once, before the first brief:
 - **Periodic sweep, with the user's OK.** Run `sweep-worktrees.sh`. It's
   a dry run by default and shows keep or remove with a reason for each
   worktree.
-  - It only looks under Claude's scratch root (`/private/tmp/claude-<uid>/`)
+  - It only looks under Claude's scratch root (`/tmp/claude-<uid>/`)
     unless `--only <dir>` says otherwise, so the user's checkout and other
-    tools' worktrees (e.g. Orca's) are left alone.
-  - It keeps a worktree that is locked, has a process running in it, is
-    on an open PR's head, has unpushed commits, uncommitted work or env
-    files, or was modified in the last 30 minutes. If `gh` can't list
-    open PRs, it stops without sweeping.
-  - `--apply` backs up `git worktree list --porcelain`, removes the stale
-    ones (without `--force`), and runs `git worktree prune`.
+    tools' worktrees (e.g. an editor's or terminal's) are left alone.
+  - It keeps a worktree that is locked, missing, has a process running
+    in it, is on an open PR's head, has commits no remote has,
+    uncommitted or untracked files, ignored files other than
+    dependencies and build output (e.g. `.env`), or was modified in the
+    last 30 minutes. If `gh` or `lsof` isn't available, it stops
+    without sweeping.
+  - `--apply` backs up `git worktree list --porcelain` and removes the
+    stale ones without `--force`. It doesn't run `git worktree prune`,
+    which would touch worktrees outside its scope.
   - Never touch the user's checkout or another tool's worktrees.
 - **Old idle processes:**
   - Record each one's command line, cwd and start time first.
@@ -208,9 +242,10 @@ Once, before the first brief:
 ## Shared machine
 
 - Never stop servers or processes you didn't start.
-- One port per agent. Keep track of running dev servers: `devports`
-  (Nedryland's zsh command) lists each local server's port, worktree and
-  PR; without it, use `lsof -nP -iTCP -sTCP:LISTEN`.
+- One port per agent. Keep track of running dev servers: if the
+  `devports` command is installed (from Nedryland's zsh config), it lists
+  each local server's port, worktree and PR. Otherwise use
+  `lsof -nP -iTCP -sTCP:LISTEN`.
 - No unit tests while a dev server serves the same worktree.
 - e2e: build, serve on a free port, and run with limited workers.
 - Don't trigger CI by hand; a push triggers it.
@@ -219,13 +254,15 @@ Once, before the first brief:
 
 - **Commits:** follow the repo's conventions. Failing that: Conventional
   Commits with no scope, a subject of 50 characters or less, a *why*
-  body, signed, with the environment's attribution trailer. `fix:` only
+  body, signed if the repo signs commits, with the environment's
+  attribution trailer. `fix:` only
   for app bugs.
 - **Style:** the project's spelling and style rules cover comments,
   commits and PR text too.
 - **Secrets:** never print, log or commit secrets or private data. Use
   placeholder names in briefs.
-- **Images:** check for private faces and strip metadata.
+- **Images:** if the project publishes photos, check them for private
+  people and strip location and camera metadata.
 - **Publishing:** never publish externally without asking.
 - **Memory:** save durable preferences and corrections with their *why*.
   Update an existing memory rather than duplicating it.
@@ -238,10 +275,13 @@ grow with what you learn.
 - When you learn something durable about how the user wants to work (a
   correction, a new rule, or a confirmed approach), save it to memory as
   usual, and also propose it for this skill.
-- Batch these: at a natural pause, open one small draft PR against the
-  skill's source repo (Nedryland, `skills/tech-lead/SKILL.md`) with the
-  new rules, each with a short *why* in the PR body.
+- Batch these: at a natural pause, open one small draft PR that edits
+  this file in its source repo, with the new rules and a short *why* for
+  each in the PR body. The source repo is the git repo containing this
+  skill's base directory (`git -C <base dir> rev-parse --show-toplevel`);
+  if that isn't a git repo, ask the user where the skill lives.
 - That PR goes through the same lifecycle as any other: two reviews, then
-  ready, then the user merges.
+  ready, then the user merges. Run `pr-status.sh` from that repo when
+  checking its gate.
 - Rules specific to one project belong in that project's memory or
   `CLAUDE.md`, not here.

@@ -10,9 +10,10 @@
 #   pr-status.sh show <pr>               # every logged review of a PR
 #
 # Reviews are logged locally (in the repo's common git dir), never posted
-# to GitHub. A review only counts for the SHA it ran against, and only a
-# `clear` or `waived` verdict counts toward the gate, so a push after
-# fixes resets the count until fresh reviews clear the new head.
+# to GitHub. A review only counts for the SHA it ran against, and each
+# reviewer's latest verdict for that SHA wins. A head clears the gate with
+# two reviewers at `clear` or `waived` and none at `changes`, so a push
+# after fixes resets the count until fresh reviews clear the new head.
 set -euo pipefail
 
 # `cd && pwd` instead of `--path-format=absolute`, which needs git 2.31+.
@@ -35,6 +36,13 @@ case "${1:-}" in
       clear|changes|waived) ;;
       *) echo "verdict must be clear, changes or waived" >&2; exit 1 ;;
     esac
+    case "$pr_number" in
+      *[!0-9]*|"") echo "pr must be a number, like 7" >&2; exit 1 ;;
+    esac
+    case "$reviewer" in
+      *[[:space:]]*|"") echo "reviewer must be one word, like review-7-a" >&2; exit 1 ;;
+    esac
+    reviewer=$(printf '%s' "$reviewer" | tr '[:upper:]' '[:lower:]')
     case "$sha" in
       *[!0-9a-f]*|"") echo "sha must be a full 40-character commit SHA" >&2; exit 1 ;;
     esac
@@ -63,6 +71,11 @@ case "${1:-}" in
     ;;
 esac
 
+# A repo with workflows that shows no checks yet is waiting on CI, not
+# running without it (e.g. right after a push).
+has_workflows=""
+[ -n "$(git ls-tree -d HEAD .github/workflows 2>/dev/null)" ] && has_workflows=1
+
 printf '%-6s %-6s %-8s %-8s %s\n' PR STATE CHECKS REVIEWS TITLE
 gh pr list --state open --limit 100 \
   --json number,title,isDraft,headRefOid,statusCheckRollup \
@@ -79,12 +92,22 @@ gh pr list --state open --limit 100 \
     ] | @tsv' |
   sort -n |
   while IFS=$'\t' read -r number state checks head title; do
-    reviews=$(read_log | awk -F'\t' -v n="$number" -v h="$head" \
-      '$1 == n && $2 == h && ($4 == "clear" || $4 == "waived") { seen[$3] = 1 }
-       END { print length(seen) }')
+    [ "$checks" = "-" ] && [ -n "$has_workflows" ] && checks="waiting"
+    # Each reviewer's latest verdict for this head: "<cleared> <changes>".
+    read -r reviews changes < <(read_log | awk -F'\t' -v n="$number" -v h="$head" \
+      '$1 == n && $2 == h { last[$3] = $4 }
+       END {
+         for (r in last) {
+           if (last[r] == "clear" || last[r] == "waived") ok++
+           else if (last[r] == "changes") open++
+         }
+         print ok + 0, open + 0
+       }')
     flag=""
     # "-" means the repo runs no checks on this PR, which doesn't block.
-    if [ "$state" = "ready" ] && { [ "$reviews" -lt 2 ] || [ "$checks" = "fail" ] || [ "$checks" = "running" ]; }; then
+    if [ "$changes" -gt 0 ]; then
+      flag="  <- $changes review(s) want changes"
+    elif [ "$state" = "ready" ] && { [ "$reviews" -lt 2 ] || { [ "$checks" != "pass" ] && [ "$checks" != "-" ]; }; }; then
       flag="  <- not cleared for ready"
     fi
     printf '%-6s %-6s %-8s %-8s %s%s\n' "#$number" "$state" "$checks" "$reviews/2" "$title" "$flag"
