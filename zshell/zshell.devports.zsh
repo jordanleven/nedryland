@@ -5,11 +5,13 @@
 # checks, the latest commit and a URL. Inside a git repo it shows the
 # servers running from that repo's worktrees, sorted by PR number, with
 # rows without an open PR last. Outside one it lists every server by
-# port, without the PR columns. On a terminal it fits the screen width:
-# it shortens the commit, folds the URL into a link on the port, drops
-# the commit and then shortens the worktree. --wide keeps every column.
+# port, without the PR columns. On a terminal it clears the screen,
+# sorts PRs by how close they are to merging, and fits the screen width:
+# the port links to its URL, the worktree shows in the PR column of rows
+# without an open PR, and the commit shrinks or goes. --wide keeps every
+# column.
 
-DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--wide]"
+DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--no-clear] [--wide]"
 
 # Prints owner/repo for a GitHub remote URL, either SSH or HTTPS.
 devports_github_repo() {
@@ -52,7 +54,9 @@ devports_list() {
 
   local show_pr=1
   local use_color=1
+  local tty=1
   local fit=1
+  local clear=1
   local repo=""
   local repo_common_dir=""
   local main_worktree=""
@@ -71,6 +75,7 @@ devports_list() {
         ;;
       --no-pr) show_pr=0 ;;
       --no-color) use_color=0 ;;
+      --no-clear) clear=0 ;;
       --wide) fit=0 ;;
       -h|--help)
         echo "$DEVPORTS_USAGE"
@@ -84,7 +89,7 @@ devports_list() {
     shift
   done
   [[ -t 1 && -z $NO_COLOR ]] || use_color=0
-  [[ -t 1 ]] || fit=0
+  [[ -t 1 ]] || tty=0 fit=0 clear=0
 
   # Inside a repo, only its worktrees' servers are listed, and its origin
   # names the GitHub repo unless -R says otherwise.
@@ -137,12 +142,13 @@ devports_list() {
   fi
 
   # Off a terminal, or with --wide, every column keeps its full width so
-  # scripts get a stable layout. On one, shrink to the width in order:
-  # shorten the commit to 20, drop the URL (the port links to it instead),
-  # drop the commit, then shorten the worktree. Below, 27, 47 and 22 are
-  # the worktree, commit and URL (at most 21) columns with their spaces.
-  local -i name_width=26 commit_width=46 show_commit=1 show_url=1 cols
-  local -i fixed_width=$(( show_pr ? 35 : 7 ))
+  # scripts get a stable layout. On one, the port links to its URL and,
+  # with PR columns, the worktree moves into the PR column; then the
+  # commit shrinks to 20 and goes. fixed_width is everything before the
+  # commit, with spaces.
+  local -i name_width=26 pr_width=12 commit_width=46 show_commit=1 cols
+  local -i show_url=$(( ! fit )) show_name=$(( ! fit || ! show_pr ))
+  local -i fixed_width=$(( show_pr ? 38 : 33 ))
   local ellipsis=""
   if (( fit ))
   then
@@ -151,30 +157,28 @@ devports_list() {
     # Without a UTF-8 locale, … counts as 3 columns; use ... to match.
     ellipsis="…"
     (( ${#ellipsis} == 1 )) || ellipsis="..."
-    (( fixed_width + 27 + 47 + 22 > cols )) && commit_width=$(( cols - fixed_width - 27 - 22 - 1 ))
-    if (( commit_width < 20 ))
-    then
-      show_url=0
-      commit_width=$(( cols - fixed_width - 27 - 1 ))
-      (( commit_width > 46 )) && commit_width=46
-    fi
+    (( show_pr )) && pr_width=16
+    (( fixed_width + 47 > cols )) && commit_width=$(( cols - fixed_width - 1 ))
     if (( commit_width < 20 ))
     then
       show_commit=0
-      (( fixed_width + 26 > cols )) && name_width=$(( cols - fixed_width ))
+      (( ! show_pr && fixed_width > cols )) && name_width=$(( cols - 7 ))
       (( name_width < 8 )) && name_width=8
     fi
   fi
 
   local header
-  header=$(printf "%-6s %-${name_width}s" PORT WORKTREE)
-  (( show_pr )) && header+=$(printf ' %-12s %-6s %-7s' PR STATUS CHECKS)
+  header=$(printf '%-6s' PORT)
+  (( show_name )) && header+=$(printf " %-${name_width}s" WORKTREE)
+  (( show_pr )) && header+=$(printf " %-${pr_width}s %-6s %-7s" PR STATUS CHECKS)
   (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
   (( show_url )) && header+=" URL"
+  # Home and erase, not \e[3J, so scrollback survives.
+  (( clear )) && print -n $'\e[H\e[2J'
   print -r -- "${c[bold]}$header${c[reset]}"
 
   local -A seen
-  local pid cwd port root name sha subject pr key state checks
+  local pid cwd port root name sha subject pr key group state checks
   local port_col name_col commit_col pr_col state_col checks_col url row_color row
   for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
@@ -200,7 +204,7 @@ devports_list() {
       url="http://localhost:$port"
 
       port_col=$(printf '%-6s' $port)
-      # With the URL column gone, the port links to it (OSC 8) instead.
+      # Without the URL column, the port links to it (OSC 8) instead.
       (( ! show_url && use_color )) && port_col=$'\e]8;;'"$url"$'\e\\'"$port"$'\e]8;;\e\\'"${port_col#$port}"
       name_col=$(printf "%-${name_width}s" "$(devports_clip "$name" $name_width "$ellipsis")")
       commit_col=$(printf "%-${commit_width}s" "$(devports_clip "$subject" $commit_width "$ellipsis")")
@@ -210,23 +214,51 @@ devports_list() {
         row="$port_col $name_col"
         (( show_commit )) && row+=" $commit_col"
         (( show_url )) && row+=" $url"
-        printf '%06d %05d\t%s\n' 0 $port "$row"
+        printf '0 %06d %05d\t%s\n' 0 $port "$row"
         continue
       fi
 
       pr=${prs[$sha]:--}
       state=${pr_states[$sha]}
       checks=${pr_checks[$sha]}
-      # Sort key: open PR number, else a large number so "-" and merged
-      # rows sort last, then by port.
+      # Sort key: on a terminal, a readiness group (ready before draft,
+      # then pass or no checks, running, fail; no open PR last); then the
+      # open PR number, else a large number so "-" and merged rows sort
+      # last; then the port.
       key=999999
-      [[ $pr == \#* ]] && key=${pr#\#}
+      group=0
+      if [[ $pr == \#* ]]
+      then
+        key=${pr#\#}
+        if (( tty ))
+        then
+          group=1
+          [[ $checks == running ]] && group=2
+          [[ $checks == fail ]] && group=3
+          [[ $state == draft ]] && (( group += 3 ))
+        fi
+      else
+        (( tty )) && group=7
+      fi
 
       # Pad each field first, then wrap it in color, so the escape codes
-      # never count toward the column widths.
-      pr_col=$(printf '%-12s' $pr)
-      state_col=$(printf '%-6s' "$state")
-      checks_col=$(printf '%-7s' "$checks")
+      # never count toward the column widths. On a terminal the values are
+      # title-cased, and rows without an open PR name their worktree in the
+      # PR column when it has no column of its own.
+      if [[ $pr != \#* ]] && (( ! show_name ))
+      then
+        pr_col=$(printf "%-${pr_width}s" "$(devports_clip "$name" $pr_width "$ellipsis")")
+      else
+        pr_col=$(printf "%-${pr_width}s" $pr)
+      fi
+      if (( tty ))
+      then
+        state_col=$(printf '%-6s' "${(C)state}")
+        checks_col=$(printf '%-7s' "${(C)checks}")
+      else
+        state_col=$(printf '%-6s' "$state")
+        checks_col=$(printf '%-7s' "$checks")
+      fi
       row_color=
       if [[ $pr == \#* ]]
       then
@@ -244,12 +276,14 @@ devports_list() {
       else
         row_color=${c[dim]}
       fi
-      row="$port_col $name_col $pr_col $state_col $checks_col"
+      row=$port_col
+      (( show_name )) && row+=" $name_col"
+      row+=" $pr_col $state_col $checks_col"
       (( show_commit )) && row+=" $commit_col"
       (( show_url )) && row+=" $url"
-      printf '%06d %05d\t%s%s%s\n' $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
+      printf '%d %06d %05d\t%s%s%s\n' $group $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
     done
-  done | sort -k1,1n -k2,2n | cut -f2-
+  done | sort -k1,1n -k2,2n -k3,3n | cut -f2-
 }
 
 alias devports="devports_list"
