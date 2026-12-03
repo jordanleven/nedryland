@@ -13,7 +13,8 @@ DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color]"
 devports_github_repo() {
   local remote_url="$1"
 
-  remote_url="${remote_url%.git}"
+  remote_url="${${remote_url%/}%.git}"
+  remote_url="${remote_url/#https:\/\/*@github.com/https://github.com}"
   case "$remote_url" in
     git@github.com:*/*) printf "%s" "${remote_url#git@github.com:}" ;;
     ssh://git@github.com/*/*) printf "%s" "${remote_url#ssh://git@github.com/}" ;;
@@ -28,6 +29,7 @@ devports_git_common_dir() {
   local directory="$1"
   local common_dir
 
+  [[ -n $directory ]] || return 1
   common_dir=$(git -C "$directory" rev-parse --git-common-dir 2>/dev/null) || return 1
   [[ $common_dir == /* ]] || common_dir="$directory/$common_dir"
   printf "%s" "${common_dir:A}"
@@ -35,7 +37,6 @@ devports_git_common_dir() {
 
 devports_list() {
   emulate -L zsh
-  setopt null_glob
 
   local show_pr=1
   local use_color=1
@@ -47,6 +48,11 @@ devports_list() {
   do
     case "$1" in
       -R)
+        if (( $# < 2 )) || [[ -z $2 ]]
+        then
+          echo "$DEVPORTS_USAGE" >&2
+          return 1
+        fi
         repo="$2"
         shift
         ;;
@@ -88,20 +94,25 @@ devports_list() {
   # carry draft/ready and a one-word check summary: fail beats running
   # beats pass; no checks at all leaves it blank.
   local -A prs pr_states pr_checks
-  local line
+  local line merged_prs open_prs
   local -a fields
   if (( show_pr ))
   then
-    for line in ${(f)"$(gh pr list -R "$repo" --state merged --limit 100 --json number,headRefOid --jq '.[] | "\(.headRefOid) merged #\(.number)"' 2>/dev/null)"}
+    if ! merged_prs=$(gh pr list -R "$repo" --state merged --limit 100 --json number,headRefOid --jq '.[] | "\(.headRefOid) merged #\(.number)"' 2>/dev/null)
+    then
+      print -u2 "devports: couldn't load PRs for $repo from gh, so the PR columns are empty"
+    fi
+    for line in ${(f)merged_prs}
     do
       prs[${line%% *}]=${line#* }
     done
-    for line in ${(f)"$(gh pr list -R "$repo" --state open --limit 200 --json number,headRefOid,isDraft,statusCheckRollup --jq '
+    open_prs=$(gh pr list -R "$repo" --state open --limit 200 --json number,headRefOid,isDraft,statusCheckRollup --jq '
       .[] | [.statusCheckRollup[]? | if .__typename == "StatusContext"
         then (if .state == "SUCCESS" then "pass" elif (.state == "PENDING" or .state == "EXPECTED") then "running" else "fail" end)
         else (if .status != "COMPLETED" then "running" elif (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED") then "pass" else "fail" end)
         end] as $c
-      | "\(.headRefOid) #\(.number) \(if .isDraft then "draft" else "ready" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)"' 2>/dev/null)"}
+      | "\(.headRefOid) #\(.number) \(if .isDraft then "draft" else "ready" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)"' 2>/dev/null)
+    for line in ${(f)open_prs}
     do
       fields=(${=line})
       prs[$fields[1]]=$fields[2]
@@ -120,25 +131,27 @@ devports_list() {
   local -A seen
   local pid cwd port root name sha subject pr key state checks
   local pr_col state_col checks_col url row_color
-  for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk '$1 ~ /node|python/ {print $2}' | sort -u)"}
+  for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
     cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+    # An unreadable cwd would make git fall back to $PWD, so skip the pid.
+    [[ -n $cwd ]] || continue
     if [[ -n $repo_common_dir ]] && [[ $(devports_git_common_dir "$cwd") != "$repo_common_dir" ]]
     then
       continue
     fi
+    root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)
+    name=${root:t}
+    [[ -z $root ]] && name=${cwd:t}
+    [[ -n $main_worktree && $root == "$main_worktree" ]] && name="main checkout"
+    sha=$(git -C "$cwd" rev-parse HEAD 2>/dev/null)
+    subject=$(git -C "$cwd" log -1 --format=%s 2>/dev/null)
     for port in ${(f)"$(lsof -nP -a -p $pid -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {sub(/.*:/, "", $9); print $9}' | sort -un)"}
     do
       [[ -n ${seen[$port]} ]] && continue
       seen[$port]=1
       # Vite's HMR and devtools sockets sit on high ports; skip them.
       (( port > 9999 )) && continue
-      root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)
-      name=${root:t}
-      [[ -z $root ]] && name=${cwd:t}
-      [[ -n $main_worktree && $root == $main_worktree ]] && name="main checkout"
-      sha=$(git -C "$cwd" rev-parse HEAD 2>/dev/null)
-      subject=$(git -C "$cwd" log -1 --format=%s 2>/dev/null)
       url="http://localhost:$port"
 
       if (( ! show_pr ))
