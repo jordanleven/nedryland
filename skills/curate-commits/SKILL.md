@@ -121,11 +121,7 @@ Use the Conventional Commits format:
 
 #### 7. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, use:
-
-```
-git push --force-with-lease --force-if-includes
-```
+**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR in one command, exactly as shown in [Push and mark the PR as curated](#push-and-mark-the-pr-as-curated).
 
 **Never use `--force` alone.** `--force-with-lease --force-if-includes` is the only acceptable option: it rejects the push if someone else has pushed commits to your branch that you don't have locally, preventing you from silently overwriting their work.
 
@@ -219,14 +215,52 @@ When squashing multiple commits into one, write a unified message that captures 
 
 #### 5. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, use:
-
-```
-git push --force-with-lease --force-if-includes
-```
+**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR in one command, exactly as shown in [Push and mark the PR as curated](#push-and-mark-the-pr-as-curated).
 
 **Never use `--force` alone.** `--force-with-lease --force-if-includes` is the only acceptable option: it rejects the push if someone else has pushed commits to your branch that you don't have locally, preventing you from silently overwriting their work.
 
 #### 6. Summarize the result
 
 After curating, output a summary of the final commit list (one line per commit) and a brief explanation of what was consolidated and why the resulting history is the right shape for main.
+
+---
+
+## Push and mark the PR as curated
+
+Both modes finish with this. Once the user approves the push, run this as **one** command, so the marker comment follows the push with nothing in between:
+
+```sh
+git push --force-with-lease --force-if-includes && \
+if pr=$(gh pr view --json number --jq .number 2>/dev/null); then
+  sha=$(git rev-parse HEAD)
+  me=$(gh api user --jq .login)
+  body=$(printf '<!-- curate-commits -->\nCurated for main at %s.' "$sha")
+  id=$(gh api "repos/{owner}/{repo}/issues/$pr/comments" --paginate \
+    --jq ".[] | select(.user.login == \"$me\" and (.body | startswith(\"<!-- curate-commits -->\"))) | .id" | tail -n 1)
+  if [ -n "$id" ]; then
+    gh api -X PATCH "repos/{owner}/{repo}/issues/comments/$id" -f body="$body" --silent
+  else
+    gh api -X POST "repos/{owner}/{repo}/issues/$pr/comments" -f body="$body" --silent
+  fi && \
+  { gh label create curated --color 0E8A16 --description "Commits curated for main" 2>/dev/null; \
+    gh pr edit "$pr" --add-label curated; }
+fi
+```
+
+It does three things, in this order:
+
+1. **Pushes.** If the push fails, nothing else runs.
+2. **Posts the marker comment** with the new head SHA. If the PR already has a marker comment from this account, it edits that one instead of adding another. A repo Action waits at most 60 seconds after a push for this comment, so do not split this command up or put a prompt or any slow step between the push and the comment.
+3. **Adds the `curated` label** last, creating the label first if the repo does not have it. Labeling after the comment means the Action never sees the label without a matching comment.
+
+If the branch has no PR, the command pushes and stops quietly.
+
+### Rules
+
+- **Use the user's own `gh` auth.** Never set `GH_TOKEN` or `GITHUB_TOKEN` or use any other token. The Action only trusts marker comments from the `jordanleven` account.
+- **Keep the marker out of history.** Never put it in the PR body or in commit messages, where squash merges would carry it into main.
+- **Do not change the marker's wording.** Other tools match the first line `<!-- curate-commits -->` and the second line `Curated for main at <full 40-character SHA>.` exactly.
+
+### When the mark goes stale
+
+The mark applies only to the exact SHA it names. Any later push makes it stale, and a repo Action, such as jordanleven.com's, removes the `curated` label then. After pushing review fixes, curate again: the new push refreshes the comment with the new SHA and puts the label back.
