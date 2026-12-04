@@ -27,14 +27,15 @@ Actions minutes.
       **Validation steps** near the top and a `## Status` section for
       review lines (see "Writing agent briefs"). If the `pr-create` skill
       is installed, use it for title and body style, but still state
-      these rules in every brief. Implementers **never** mark a PR ready, even if their brief
-      or their checks say it's done. After every PR an agent opens, check
+      these rules in every brief. Implementers **never** mark a PR
+      ready, even if their brief or their checks say it's done. After every PR an agent opens, check
       `gh pr view <pr> --json isDraft` yourself, and move it back with
       `gh pr ready <pr> --undo` if needed.
 - [ ] **2. Two independent reviews, while it's a draft.** Dispatch **at
       least two** new agents (never reuse a reviewer, so each review is
-      independent), each running the review skill (`/code-review`, or
-      whichever review skill is installed; say which one you used).
+      independent), each running `/code-review`. The Status line format
+      names it, and checks may parse it, so use no other review skill; if
+      the repo's environment has no `/code-review`, ask the user.
       - Each reviewer creates its own detached worktree at the PR's head
         (`<scratch>/pr-<n>-review-<x>`), locks it while working, and
         unlocks and removes it when done.
@@ -51,14 +52,17 @@ Actions minutes.
         nits alone are fine), `changes requested`, or `blockers`.
       - Record each finished review in the PR body's `## Status` section,
         exactly as `- /code-review (agent <x>): <verdict> on <sha>`
-        (checks may parse these lines). Edit the body with
-        `gh api repos/{owner}/{repo}/pulls/<pr> -X PATCH -F body=@<file>`.
+        (checks may parse these lines). Only you edit Status. Edit the
+        body with `gh api repos/{owner}/{repo}/pulls/<pr> -X PATCH -F
+        body=@<file>`, not `gh pr edit`, which can exit non-zero on a
+        Projects (classic) deprecation error even when the edit worked.
 - [ ] **3. Fix, then re-review.** Report the findings to the user (format
       below), asking only the decisions they raise. Send **one** fixer
       agent all the findings together, normally the implementer reused.
-      It works and tests in the implementer's worktree, where the PR's
-      dev server runs, and restarts that server after fixing so the
-      Validation steps links serve the new code. Every blocker and
+      It works in the implementer's worktree, where the PR's dev server
+      runs, and restarts that server after fixing so the Validation steps
+      links serve the new code. It runs unit tests in a separate detached
+      worktree or on another port. Every blocker and
       should-fix gets fixed, or the user explicitly waives it; nits are
       fixed unless the user says to skip them. Review lines only count
       for the SHA they name, so after a push that changes logic, run two
@@ -66,7 +70,8 @@ Actions minutes.
       nits) or waived findings, ask the user whether the existing reviews
       stand. If so, add an `approved` line for the new head per reviewer,
       keeping the exact format, with an indented note under it saying
-      the user waived the re-review.
+      the user waived the re-review. Fixing nits after two approvals
+      needs no re-review if the user waives it.
 - [ ] **4. The user looks locally.** Once the head has two `approved`
       lines and none at `changes requested` or `blockers`, tell the user
       it's ready for their look, with the PR's Validation steps links.
@@ -75,23 +80,41 @@ Actions minutes.
       run `gh pr ready <pr>`. That starts full CI (e.g. staging deploy and
       e2e), and the user reviews the code then. A CI failure goes back to
       an agent (see "Failing CI"); bring it back to the user only if the
-      fix changes something they'd see.
+      fix changes something they'd see. See "New heads after ready" for
+      what a push now needs.
 - [ ] **6. Curated and rebased.** Before the user merges, the PR shows
-      Curated: Yes and Rebased: Yes (in `devports`, or check by hand).
-      Curating is the `curate-commits` skill, which marks the PR with a
-      `curated` label and a marker comment for its head. Any later push
-      makes it stale, so if fixes land after curating, curate again.
+      Curated: Yes and Rebased: Yes in `devports`. Curating is an agent
+      running the `curate-commits` skill (Mode 2, "Curate for main"),
+      which pushes only with the user's approval and then marks the PR
+      with a `curated` label and a marker comment naming its head. Any
+      later push makes it stale, so if fixes land after curating, curate
+      again. Without `devports`, check by hand: the `curated` label plus
+      a `<!-- curate-commits -->` comment naming the current head, and 0
+      commits behind the base. If `curate-commits` isn't installed, ask
+      the user whether curation applies to this repo.
 - [ ] **7. The user merges.** Never merge yourself.
 - [ ] **8. Clean up after merge or close.** Send a `housekeeper` agent
-      to stop that PR's dev server and remove its `pr-<n>-*` worktrees
-      (the agents that started them have usually finished). Merged PRs'
+      to stop that PR's dev server (it may, though another agent started
+      it) and remove its `pr-<n>-*` worktrees (the agents that started
+      them have usually finished). Merged PRs'
       servers don't linger. See "Cleanup".
 
-**Already-ready PRs that skipped the gate.** If your own agents opened
-them, move them back to draft with `gh pr ready <pr> --undo` until they've
-passed steps 2–4, and tell the user which ones and why. Never move the
-user's PRs, bots' PRs (e.g. Dependabot) or anyone else's; list them for
-the user instead.
+**New heads after ready.** Review lines name a SHA, so any push needs
+them renewed:
+- If the push only changed history (`git diff <old> <new>` is empty:
+  a curate, a clean rebase, a reword), carry the approvals forward. Add
+  a Status line per approval for the new SHA, with an indented note
+  `carried from <old>; tree unchanged`.
+- Any content change after ready (a CI fix, or changes from the user's
+  code review) needs two fresh reviews of the new head. The PR stays
+  ready, since CI is already running.
+- Then curate again before merge. Carrying approvals over history-only
+  pushes is what ends the curate → re-review loop.
+
+**Ready PRs that skipped the gate.** You can't reliably tell who opened a
+PR, so never move one back to draft on your own (except one your agent
+just opened, per step 1). List ready PRs without two approvals on their
+head for the user, and ask what to do.
 
 **Stacked PRs.**
 - A fix goes into the commit that introduced the code (`git commit
@@ -135,11 +158,13 @@ the user instead.
 
 **Status at a glance.** `pr-status.sh` prints every open PR's
 draft/ready state, CI result, how many `approved` review lines its body
-has for the current head, and NEXT: who it's waiting on. `Agents` (draft,
-fewer than two approvals, or changes requested), `You` (draft with two
-approvals: ready for the user's look), `CI` (ready, checks running or
-failing) or `Merge` (ready, checks passing). Run it before answering
-"what can I review?" and before every `gh pr ready`.
+has for the current head, and NEXT: who it's waiting on. `Agents` (fewer
+than two approvals on the head, or any changes requested, draft or
+ready), `You` (draft with two approvals: ready for the user's look), `CI`
+(ready, two approvals, checks running or failing) or `Merge` (ready, two
+approvals, checks passing). `Merge` doesn't check curation; step 6 still
+applies. Run it before answering "what can I
+review?" and before every `gh pr ready`.
 
 ## Bootstrap the project
 
@@ -210,7 +235,8 @@ Once, before the first brief:
 - **Bring PR bodies up to the template when you touch them.** When a
   repo adopts a new PR template, don't bulk-rewrite old PR bodies. Any
   agent that pushes to a PR rewrites its body to the template in the
-  same step, and no PR goes ready without the template filled in.
+  same step, keeping the existing `## Status` section and its lines
+  exactly as they are. No PR goes ready without the template filled in.
 - Say **"stop and wait"** explicitly when a step depends on someone else.
 - **Reviewers are read-only toward the PR:** no edits, commits, pushes
   or GitHub comments. Their only writes are creating, locking, unlocking
@@ -265,8 +291,9 @@ Once, before the first brief:
     in it, is on an open PR's head, has commits no remote or merged PR
     has, uncommitted or untracked files, ignored local files (e.g.
     `.env`, databases or keys, even inside build directories), or was
-    modified in the last 30 minutes. It fetches with `--prune` first. If
-    the fetch, `gh` or `lsof` fails, it stops without sweeping.
+    modified in the last 30 minutes. With `--apply` it first fetches the
+    PR remote with `--prune`; dry runs use existing refs. If the fetch,
+    `gh`, `lsof` or `git worktree list` fails, it stops without sweeping.
   - `--apply` backs up `git worktree list --porcelain` and removes the
     stale ones without `--force`. It doesn't run `git worktree prune`,
     which would touch worktrees outside its scope.
@@ -289,7 +316,8 @@ Once, before the first brief:
 - One port per agent. Keep track of running dev servers: if a `devports`
   command is installed, it lists each local server's port, worktree and
   PR. Otherwise use `lsof -nP -iTCP -sTCP:LISTEN`.
-- No unit tests while a dev server serves the same worktree, unless they run on another port or a copy.
+- No unit tests in a worktree a dev server is serving; run them in a
+  separate detached worktree or on another port.
 - e2e: build, serve on a free port, and run with limited workers.
 - Don't dispatch workflows by hand; a push triggers CI. Re-running failed
   jobs is covered under "Failing CI".

@@ -18,7 +18,7 @@
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on the head of an open PR
 #   - has commits that no remote branch or merged PR contains (after a
-#     `git fetch --all --prune`)
+#     `git fetch --prune` of the PR remote, which only --apply runs)
 #   - has uncommitted or untracked files
 #   - has ignored local files (e.g. .env files, local databases, keys,
 #     even inside build output), since removing a worktree deletes its
@@ -69,24 +69,37 @@ if ! command -v lsof >/dev/null; then
   echo "lsof isn't available, so nothing was swept." >&2
   exit 1
 fi
-# Drop remote-tracking refs for deleted branches, so commits only they
-# held don't count as pushed.
-if ! git fetch --all --prune --quiet; then
-  echo "Couldn't fetch with --prune, so nothing was swept." >&2
-  exit 1
+# With --apply, drop remote-tracking refs for deleted branches first, so
+# commits only they held don't count as pushed. Fetch only the remote gh
+# uses, so one dead remote doesn't block the sweep. Dry runs don't fetch.
+if [ "$apply" -eq 1 ]; then
+  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)
+  remote=""
+  for r in $(git remote); do
+    case "$(git remote get-url "$r")" in
+      *[:/]"$repo"|*[:/]"$repo".git|*[:/]"$repo"/) remote=$r; break ;;
+    esac
+  done
+  if [ -z "$repo" ] || [ -z "$remote" ] || ! git fetch --prune --quiet "$remote"; then
+    echo "Couldn't fetch the PR remote with --prune, so nothing was swept." >&2
+    exit 1
+  fi
+else
+  echo "Dry run: using existing remote-tracking refs; --apply fetches first."
 fi
-# Open PRs' heads are kept. Merged PRs' heads count as pushed, even after
-# a squash merge deleted the branch.
-if ! pr_heads=$(gh pr list --state all --limit 1000 --json headRefOid,state --jq '.[] | "\(.state) \(.headRefOid)"'); then
-  echo "Couldn't list PRs with gh, so nothing was swept." >&2
-  exit 1
-fi
-open_heads=$(awk '$1 == "OPEN" { print $2 }' <<<"$pr_heads")
-merged_heads=$(awk '$1 == "MERGED" { print $2 }' <<<"$pr_heads")
 
-# Merged heads this clone has, so commits from before a squash merge or a
-# force push still count as merged.
-local_merged=$(printf '%s\n' $merged_heads | git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }')
+# Open PRs' heads are kept. Merged PRs' heads count as pushed, even after
+# a squash merge deleted the branch. Merged heads this clone has also
+# cover commits from before a squash merge or a force push.
+load_pr_heads() {
+  if ! open_heads=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.[].headRefOid') ||
+    ! merged_heads=$(gh pr list --state merged --limit 1000 --json headRefOid --jq '.[].headRefOid'); then
+    echo "Couldn't list PRs with gh, so nothing was swept." >&2
+    exit 1
+  fi
+  local_merged=$(printf '%s\n' $merged_heads | git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }')
+}
+load_pr_heads
 merged_contains() {
   grep -qx "$1" <<<"$merged_heads" && return 0
   [ -n "$local_merged" ] || return 1
@@ -105,8 +118,16 @@ load_process_cwds() {
 }
 load_process_cwds
 
-# Ignored paths that are safe to lose: dependencies, caches and output.
-disposable='^!! (.*/)?(node_modules|dist|build|out|coverage|\.next|\.nuxt|\.output|\.turbo|\.cache|\.vite|\.parcel-cache|test-results|playwright-report|__pycache__|\.pytest_cache|\.venv|venv|target|\.DS_Store|[^/]*\.log)/?$'
+# Ignored dirs that are safe to lose: dependencies, caches and output. The
+# ignored-files check and the recently-modified scan both use this list.
+disposable_dirs="node_modules dist build out coverage .next .nuxt .output .turbo .cache .vite .parcel-cache test-results playwright-report __pycache__ .pytest_cache .venv venv target"
+# Dependency dirs hold third-party keys and certs, so the secrets scan
+# skips them.
+dependency_dirs="node_modules .venv venv target"
+disposable="^!! (.*/)?($(printf '%s\n' $disposable_dirs | sed 's/\./\\./g' | paste -sd '|' -)|\.DS_Store|[^/]*\.log)/?$"
+prune_args=(\( -name .git)
+for d in $disposable_dirs; do prune_args+=(-o -name "$d"); done
+prune_args+=(\))
 
 has_process() {
   local path=$1 cwd
@@ -125,7 +146,9 @@ has_secrets() {
   while IFS= read -r entry; do
     dir=${entry#!! }
     case "$dir" in */) ;; *) continue ;; esac
-    case "$dir" in node_modules/|*/node_modules/) continue ;; esac
+    for d in $dependency_dirs; do
+      case "$dir" in "$d/"|*/"$d/") continue 2 ;; esac
+    done
     if [ -n "$(find "$path/$dir" \( -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.p8' \
       -o -name '*.sqlite*' -o -name '*.db' -o -name 'credentials*' -o -name 'id_rsa*' -o -name 'id_ed25519*' -o -name '.npmrc' \) \
       -print 2>/dev/null | head -n 1)" ]; then
@@ -141,7 +164,9 @@ is_locked() {
   local admin
   [ -f "$1/.git" ] || return 1
   admin=$(sed -n 's/^gitdir: //p' "$1/.git")
-  [ -n "$admin" ] && [ -e "$admin/locked" ]
+  [ -n "$admin" ] || return 1
+  case "$admin" in /*) ;; *) admin="$1/$admin" ;; esac
+  [ -e "$admin/locked" ]
 }
 
 check() {
@@ -176,7 +201,7 @@ check() {
     echo "ignored files"
   elif has_secrets "$path" "$ignored"; then
     echo "secrets in output"
-  elif [ -n "$(find "$path" \( -name .git -o -name node_modules -o -name dist -o -name build -o -name target -o -name .venv -o -name .next -o -name .cache \) -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
+  elif [ -n "$(find "$path" "${prune_args[@]}" -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
     echo "recently modified"
   fi
 }
@@ -203,6 +228,10 @@ handle() {
     stale+=("$path")
   fi
 }
+if ! worktrees=$(git worktree list --porcelain); then
+  echo "Couldn't list worktrees, so nothing was swept." >&2
+  exit 1
+fi
 # Read the porcelain output line by line so paths with spaces survive.
 while IFS= read -r line; do
   case "$line" in
@@ -211,7 +240,7 @@ while IFS= read -r line; do
     locked|"locked "*) locked=1 ;;
     "") handle; path="" ;;
   esac
-done < <(git worktree list --porcelain; echo)
+done < <(printf '%s\n\n' "$worktrees")
 
 [ "$in_scope" -gt 0 ] || echo "No worktrees under $only. Pass --only <dir> to sweep somewhere else."
 echo "${#stale[@]} stale worktree(s)."
@@ -226,6 +255,7 @@ echo "Backed up the worktree list to $backup"
 # ignored files, so check each worktree again right before removing it.
 # No `git worktree prune`: it would act on worktrees outside <dir> too.
 load_process_cwds
+load_pr_heads
 for path in "${stale[@]}"; do
   reason=$(check "$path" "$(git -C "$path" rev-parse -q --verify HEAD || true)" 0 "$main_checkout")
   if [ -n "$reason" ]; then
