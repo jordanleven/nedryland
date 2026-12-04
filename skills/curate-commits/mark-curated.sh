@@ -5,7 +5,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 marker='<!-- curate-commits -->'
 
 fail() {
-  echo "mark-curated: $1. The push succeeded, but the PR is not marked as curated." >&2
+  echo "mark-curated: $1. The branch is pushed, but the PR is not marked as curated. Fix the problem, then run: $0 --mark-only" >&2
   exit 1
 }
 
@@ -16,18 +16,39 @@ if [ -z "$me" ]; then
   exit 1
 fi
 
-"$script_dir/push.sh" "$@"
+branch=$(git symbolic-ref --short HEAD)
+
+if [ "${1:-}" = "--mark-only" ]; then
+  # Recovery after a failed marking: mark the head that is already pushed.
+  if [ $# -ne 1 ]; then
+    echo "Usage: $0 --mark-only" >&2
+    exit 1
+  fi
+  if ! remote=$(git config --get "branch.${branch}.remote"); then
+    echo "mark-curated: ${branch} has no upstream. Nothing was marked." >&2
+    exit 1
+  fi
+  upstream_branch=$(git config --get "branch.${branch}.merge")
+  upstream_branch=${upstream_branch#refs/heads/}
+  remote_sha=$(git ls-remote "$remote" "refs/heads/${upstream_branch}" | cut -f 1)
+  if [ "$remote_sha" != "$(git rev-parse HEAD)" ]; then
+    echo "mark-curated: HEAD is not the tip of ${remote}/${upstream_branch}. Nothing was marked." >&2
+    exit 1
+  fi
+else
+  "$script_dir/push.sh" "$@"
+  upstream_branch=$(git config --get "branch.${branch}.merge")
+  upstream_branch=${upstream_branch#refs/heads/}
+fi
 
 # Post the marker comment right after the push: a repo Action waits at most
 # 60 seconds for it.
-branch=$(git symbolic-ref --short HEAD)
-upstream_branch=$(git config --get "branch.${branch}.merge")
-upstream_branch=${upstream_branch#refs/heads/}
 
 pr=$(gh pr list --head "$upstream_branch" --state open --json number,isCrossRepository \
   --jq '[.[] | select(.isCrossRepository | not)][0].number // empty') ||
   fail "Could not look up the PR for ${upstream_branch}"
 if [ -z "$pr" ]; then
+  echo "No open PR for ${upstream_branch}; pushed but not marked."
   exit 0
 fi
 

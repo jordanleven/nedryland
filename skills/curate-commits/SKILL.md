@@ -258,11 +258,17 @@ Only Mode 2 does this. `mark-curated.sh` runs these steps in order:
 
 1. **Checks `gh` auth.** If `gh api user` fails, the script stops before pushing.
 2. **Pushes** through `push.sh`. If the push fails, nothing else runs.
-3. **Finds the branch's open PR** from this repo. If there is none, it stops quietly. Merged or closed PRs from an earlier use of the branch name, and PRs from forks with the same branch name, are never marked.
+3. **Finds the branch's open PR** from this repo. If there is none, it prints `No open PR for <branch>; pushed but not marked.` and exits 0. Tell the user. Merged or closed PRs from an earlier use of the branch name, and PRs from forks with the same branch name, are never marked.
 4. **Posts the marker comment** with the new head SHA. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains. It reads only the PR's first 100 comments. A repo Action waits at most 60 seconds after a push for this comment, which is why the push and the comment share one script.
 5. **Adds the `curated` label** last, creating or updating the label first with `gh label create --force`. Labeling after the comment means the Action never sees the label without a matching comment.
 
-If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked. Once the problem is fixed, run `"<skill base dir>/lease.sh"` again and pass its new SHA to `mark-curated.sh`.
+If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked. Once the problem is fixed, mark the PR without pushing again:
+
+```
+"<skill base dir>/mark-curated.sh" --mark-only
+```
+
+`--mark-only` checks gh auth, then marks the current head, but only if HEAD is exactly the tip of the remote branch. Otherwise it stops without marking anything.
 
 ### Rules
 
