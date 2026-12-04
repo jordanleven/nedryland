@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # List the repo's worktrees and say which to keep and which are stale.
-# Read-only by default; pass --apply to remove the stale ones.
+# Read-only by default. After the user approves the list, pass the
+# approved paths to --apply; only those are removed, each re-checked
+# first.
 #
 # Usage (from inside the repo):
-#   sweep-worktrees.sh [--apply] [--only <dir>]
+#   sweep-worktrees.sh [--only <dir>]
+#   sweep-worktrees.sh [--only <dir>] --apply <path>...
 #
 # Only worktrees under <dir> are considered. It defaults to Claude's
 # scratch root (/tmp/claude-<uid>/, which is /private/tmp/... on macOS),
@@ -17,23 +20,32 @@
 #     `git worktree prune`, which acts on every worktree)
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on the head of an open PR
-#   - has commits that no remote branch or merged PR contains (after a
-#     `git fetch --prune` of the PR remote, which only --apply runs)
+#   - has commits that no remote branch or merged PR contains. --apply
+#     first runs `git fetch --prune` on each remote, and only remotes
+#     that fetched count; the PR remote must fetch. Dry runs use the
+#     existing remote-tracking refs and don't fetch.
 #   - has uncommitted or untracked files
 #   - has ignored local files (e.g. .env files, local databases, keys,
 #     even inside build output), since removing a worktree deletes its
 #     ignored files
 #   - was modified in the last 30 minutes (an agent may be mid-task)
 # Everything else is stale. With --apply, the worktree list is backed up
-# first and the stale worktrees are removed.
+# first, then each given path that is still stale is removed.
 set -euo pipefail
 
-usage="usage: sweep-worktrees.sh [--apply] [--only <dir>]"
+usage="usage: sweep-worktrees.sh [--only <dir>] [--apply <path>...]"
 apply=0
+approved=()
 only="/tmp/claude-$(id -u)"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --apply) apply=1 ;;
+    --apply)
+      shift
+      if [ $# -eq 0 ]; then echo "$usage" >&2; exit 1; fi
+      apply=1
+      approved=("$@")
+      break
+      ;;
     --only)
       if [ $# -lt 2 ] || [ -z "$2" ]; then echo "$usage" >&2; exit 1; fi
       only=$2
@@ -69,19 +81,38 @@ if ! command -v lsof >/dev/null; then
   echo "lsof isn't available, so nothing was swept." >&2
   exit 1
 fi
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
 # With --apply, drop remote-tracking refs for deleted branches first, so
-# commits only they held don't count as pushed. Fetch only the remote gh
-# uses, so one dead remote doesn't block the sweep. Dry runs don't fetch.
+# commits only they held don't count as pushed. Only remotes that fetched
+# count as pushed (their refs may be stale otherwise), and the PR remote
+# must fetch. Dry runs don't fetch and count every remote.
+pushed_refs=(--remotes)
 if [ "$apply" -eq 1 ]; then
-  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)
-  remote=""
+  # GitHub owner and repo names are case-insensitive.
+  repo=$(lower "$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)")
+  pr_remote=""
+  pushed_refs=()
   for r in $(git remote); do
-    case "$(git remote get-url "$r")" in
-      *[:/]"$repo"|*[:/]"$repo".git|*[:/]"$repo"/) remote=$r; break ;;
-    esac
+    url=$(lower "$(git remote get-url "$r")")
+    is_pr_remote=0
+    if [ -n "$repo" ] && [ -z "$pr_remote" ]; then
+      case "$url" in
+        *[:/]"$repo"|*[:/]"$repo".git|*[:/]"$repo"/) is_pr_remote=1 ;;
+      esac
+    fi
+    if git fetch --prune --quiet "$r"; then
+      pushed_refs+=("--remotes=$r")
+      [ "$is_pr_remote" -eq 0 ] || pr_remote=$r
+    elif [ "$is_pr_remote" -eq 1 ]; then
+      echo "Couldn't fetch the PR remote $r with --prune, so nothing was swept." >&2
+      exit 1
+    else
+      echo "Couldn't fetch $r; its branches don't count as pushed." >&2
+    fi
   done
-  if [ -z "$repo" ] || [ -z "$remote" ] || ! git fetch --prune --quiet "$remote"; then
-    echo "Couldn't fetch the PR remote with --prune, so nothing was swept." >&2
+  if [ -z "$pr_remote" ]; then
+    echo "Couldn't find the PR remote, so nothing was swept." >&2
     exit 1
   fi
 else
@@ -100,11 +131,14 @@ load_pr_heads() {
   local_merged=$(printf '%s\n' $merged_heads | git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }')
 }
 load_pr_heads
+# Fail closed: if rev-list fails, the commits don't count as merged.
 merged_contains() {
+  local out
   grep -qx "$1" <<<"$merged_heads" && return 0
   [ -n "$local_merged" ] || return 1
   # shellcheck disable=SC2086 # one argument per SHA
-  [ -z "$(git rev-list -n 1 "$1" --not --remotes $local_merged)" ]
+  out=$(git rev-list -n 1 "$1" --not "${pushed_refs[@]}" $local_merged 2>/dev/null) || return 1
+  [ -z "$out" ]
 }
 
 # Every process's cwd. This shell has one, so an empty list means lsof
@@ -118,16 +152,30 @@ load_process_cwds() {
 }
 load_process_cwds
 
-# Ignored dirs that are safe to lose: dependencies, caches and output. The
-# ignored-files check and the recently-modified scan both use this list.
+# Ignored dirs that are safe to lose: dependencies, caches and output.
 disposable_dirs="node_modules dist build out coverage .next .nuxt .output .turbo .cache .vite .parcel-cache test-results playwright-report __pycache__ .pytest_cache .venv venv target"
 # Dependency dirs hold third-party keys and certs, so the secrets scan
 # skips them.
 dependency_dirs="node_modules .venv venv target"
 disposable="^!! (.*/)?($(printf '%s\n' $disposable_dirs | sed 's/\./\\./g' | paste -sd '|' -)|\.DS_Store|[^/]*\.log)/?$"
-prune_args=(\( -name .git)
-for d in $disposable_dirs; do prune_args+=(-o -name "$d"); done
-prune_args+=(\))
+
+# Escape a path for find's -path, which treats * ? [ ] and \ as a glob.
+glob_escape() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }
+
+# Was anything modified in the last 30 minutes? Skip .git and the dirs git
+# reports as ignored (dependencies and build output change on their own),
+# but not every dir that merely shares a name like build or out.
+recently_modified() {
+  local path=$1 entry dir prune_args
+  prune_args=(\( -path "$(glob_escape "$path")/.git")
+  while IFS= read -r entry; do
+    dir=${entry#!! }
+    case "$dir" in */) ;; *) continue ;; esac
+    prune_args+=(-o -path "$(glob_escape "$path/${dir%/}")")
+  done <<<"$2"
+  prune_args+=(\))
+  [ -n "$(find "$path" "${prune_args[@]}" -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]
+}
 
 has_process() {
   local path=$1 cwd
@@ -176,17 +224,17 @@ check() {
   elif [ ! -d "$path" ]; then
     case "$(real_path "$path")/" in
       "$only"*) echo "missing (prune)" ;;
-      *) echo "outside $only" ;;
+      *) echo "outside scope" ;;
     esac
   elif path=$(real_path "$path") && [[ "$path/" != "$only"* ]]; then
-    echo "outside $only"
+    echo "outside scope"
   elif [ "$locked" = 1 ] || is_locked "$path"; then
     echo "locked"
   elif has_process "$path"; then
     echo "process running"
   elif [ -n "$head" ] && grep -qx "$head" <<<"$open_heads"; then
     echo "open PR head"
-  elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not --remotes 2>/dev/null); then
+  elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not "${pushed_refs[@]}" 2>/dev/null); then
     echo "git error"
   elif [ -n "${unpushed:-}" ] && ! merged_contains "$head"; then
     echo "unpushed commits"
@@ -201,65 +249,90 @@ check() {
     echo "ignored files"
   elif has_secrets "$path" "$ignored"; then
     echo "secrets in output"
-  elif [ -n "$(find "$path" "${prune_args[@]}" -prune -o -mmin -30 -print 2>/dev/null | head -n 1)" ]; then
+  elif recently_modified "$path" "$ignored"; then
     echo "recently modified"
   fi
 }
 
-main_checkout=""
-in_scope=0
-stale=()
-path=""
-head=""
-locked=0
-handle() {
-  [ -n "$path" ] || return 0
-  [ -n "$main_checkout" ] || main_checkout=$path
-  local reason
-  reason=$(check "$path" "$head" "$locked" "$main_checkout")
-  case "$reason" in
-    "main checkout"|"outside "*) ;;
-    *) in_scope=$((in_scope + 1)) ;;
-  esac
-  if [ -n "$reason" ]; then
-    printf 'keep    %-20s %s\n' "$reason" "$path"
-  else
-    printf 'remove  %-20s %s\n' "stale" "$path"
-    stale+=("$path")
-  fi
-}
 if ! worktrees=$(git worktree list --porcelain); then
   echo "Couldn't list worktrees, so nothing was swept." >&2
   exit 1
 fi
 # Read the porcelain output line by line so paths with spaces survive.
+wt_paths=()
+wt_heads=()
+wt_locked=()
+n=-1
 while IFS= read -r line; do
   case "$line" in
-    "worktree "*) path=${line#worktree }; head=""; locked=0 ;;
-    "HEAD "*) head=${line#HEAD } ;;
-    locked|"locked "*) locked=1 ;;
-    "") handle; path="" ;;
+    "worktree "*)
+      n=$((n + 1))
+      wt_paths[n]=${line#worktree }
+      wt_heads[n]=""
+      wt_locked[n]=0
+      ;;
+    "HEAD "*) [ "$n" -lt 0 ] || wt_heads[n]=${line#HEAD } ;;
+    locked|"locked "*) [ "$n" -lt 0 ] || wt_locked[n]=1 ;;
   esac
-done < <(printf '%s\n\n' "$worktrees")
+done <<<"$worktrees"
+if [ "$n" -lt 0 ]; then
+  echo "Couldn't list worktrees, so nothing was swept." >&2
+  exit 1
+fi
+main_checkout=${wt_paths[0]}
 
-[ "$in_scope" -gt 0 ] || echo "No worktrees under $only. Pass --only <dir> to sweep somewhere else."
-echo "${#stale[@]} stale worktree(s)."
-[ "$apply" -eq 1 ] || { echo "Dry run. Re-run with --apply to remove them."; exit 0; }
-[ "${#stale[@]}" -gt 0 ] || exit 0
+echo "Only worktrees under $only are swept."
+if [ "$apply" -eq 0 ]; then
+  in_scope=0
+  stale=0
+  i=0
+  while [ "$i" -le "$n" ]; do
+    path=${wt_paths[i]}
+    reason=$(check "$path" "${wt_heads[i]}" "${wt_locked[i]}" "$main_checkout")
+    case "$reason" in
+      "main checkout"|"outside scope") ;;
+      *) in_scope=$((in_scope + 1)) ;;
+    esac
+    if [ -n "$reason" ]; then
+      printf 'keep    %-18s %s\n' "$reason" "$path"
+    else
+      printf 'remove  %-18s %s\n' "stale" "$path"
+      stale=$((stale + 1))
+    fi
+    i=$((i + 1))
+  done
+  [ "$in_scope" -gt 0 ] || echo "No worktrees under $only. Pass --only <dir> to sweep somewhere else."
+  echo "$stale stale worktree(s)."
+  echo "Dry run. Once the user approves, pass the approved paths: --apply <path>..."
+  exit 0
+fi
 
 backup="$git_common_dir/tech-lead/worktrees-$(date -u +%Y%m%dT%H%M%SZ).txt"
 mkdir -p "$(dirname "$backup")"
-git worktree list --porcelain > "$backup"
+printf '%s\n' "$worktrees" > "$backup"
 echo "Backed up the worktree list to $backup"
-# No --force: git refuses tracked and untracked changes. It still deletes
-# ignored files, so check each worktree again right before removing it.
-# No `git worktree prune`: it would act on worktrees outside <dir> too.
-load_process_cwds
-load_pr_heads
-for path in "${stale[@]}"; do
-  reason=$(check "$path" "$(git -C "$path" rev-parse -q --verify HEAD || true)" 0 "$main_checkout")
+# Only the approved paths, and only if they're still stale now. No
+# --force: git refuses tracked and untracked changes. It still deletes
+# ignored files, which check() looks for. No `git worktree prune`: it
+# would act on worktrees outside <dir> too.
+for arg in "${approved[@]}"; do
+  want=$(real_path "$arg")
+  match=-1
+  i=0
+  while [ "$i" -le "$n" ]; do
+    if [ "$(real_path "${wt_paths[i]}")" = "$want" ]; then match=$i; break; fi
+    i=$((i + 1))
+  done
+  if [ "$match" -lt 0 ]; then
+    echo "skipped $arg: not a worktree of this repo"
+    continue
+  fi
+  path=${wt_paths[match]}
+  head=""
+  [ ! -d "$path" ] || head=$(git -C "$path" rev-parse -q --verify HEAD || true)
+  reason=$(check "$path" "$head" "${wt_locked[match]}" "$main_checkout")
   if [ -n "$reason" ]; then
-    echo "kept $path: $reason since the check"
+    echo "kept $path: $reason"
   elif git worktree remove "$path"; then
     echo "removed $path"
   else

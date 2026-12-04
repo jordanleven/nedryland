@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
-# Show each open PR's draft/ready state, CI status, how many agent
-# reviews approved its current head, and who it's waiting on.
+# Show each open PR's draft/ready state, CI status, whether its review
+# approved the current head, and who it's waiting on.
 #
 # Usage (from inside the repo):
 #   pr-status.sh
 #
-# Reviews are read from the PR body's `## Status` section (up to the next
-# `## ` heading, ignoring fenced code), from lines exactly like:
-#   - /code-review (agent <x>): <approved | changes requested | blockers> on <sha>
-# A line counts for the head when <sha> is a 7+ character prefix of the
-# head SHA, and each agent's last line for the head wins. A push resets
-# the count until fresh reviews are recorded.
+# The review is read from the PR body's `## Status` section (up to the
+# next `#` or `## ` heading, ignoring fenced code), from lines like:
+#   - /code-review: <approved | changes requested | blockers> on <sha>
+# The older `- /code-review (agent <x>): ...` form is read too, and
+# `- /code-review: pending` means no review yet. Verdicts match in any
+# case and may end with a period. A line counts for the head when <sha>
+# is a 7+ character prefix of the head SHA; the last such line wins. Any
+# other `- /code-review` line in Status is flagged as unparsed.
 #
+# REVIEWS is 1/1 when the last line on the head is `approved`, else 0/1.
 # NEXT says who the PR is waiting on:
-#   Agents  fewer than 2 approvals on the head, or any `changes requested`
-#           or `blockers` on it (draft or ready)
-#   You     draft with 2 approvals: ready for the user's look
-#   CI      ready with 2 approvals, checks running or failing
-#   Merge   ready with 2 approvals, checks passing (or none); curation is
-#           checked separately
+#   Agents  no approval on the head, or the last line on it is
+#           `changes requested` or `blockers` (draft or ready)
+#   You     draft and approved: ready for the user's local look
+#   CI      ready and approved, checks running, failing or not yet
+#           registered
+#   Merge   ready and approved, checks passing; curation is checked
+#           separately
 set -euo pipefail
 
 if [ $# -gt 0 ]; then
@@ -39,36 +43,49 @@ gh pr list --state open --limit 1000 \
           elif ($s | map(IN("FAILURE","ERROR","TIMED_OUT","CANCELLED","ACTION_REQUIRED","STARTUP_FAILURE","STALE")) | any) then "fail"
           elif ($s | map(IN("","PENDING","EXPECTED","IN_PROGRESS","QUEUED","WAITING","REQUESTED")) | any) then "running"
           else "pass" end),
-      # Lines inside `## Status`, outside fenced code.
-      ((.body // "") | split("\n")
-        | reduce .[] as $l ({in: false, fence: false, lines: []};
-            if ($l | test("^\\s*(```|~~~)")) then .fence = (.fence | not)
-            elif .fence then .
-            elif ($l | test("^## ")) then .in = ($l | test("^## +Status\\s*$"))
+      # Lines inside `## Status`, outside fenced code. A fence closes only
+      # on the same character, repeated at least as often as it opened.
+      ((.body // "") | gsub("\r"; "") | split("\n")
+        | reduce .[] as $l ({in: false, fence: null, lines: []};
+            if .fence != null then
+              (($l | capture("^ {0,3}(?<f>`+|~+)\\s*$") | .f) // "") as $f
+              | .fence as $open
+              | if ($f | startswith($open.c)) and ($f | length) >= $open.n
+                then .fence = null else . end
+            elif ($l | test("^ {0,3}(```|~~~)")) then
+              ($l | capture("^ {0,3}(?<f>`+|~+)") | .f) as $f
+              | .fence = {c: $f[0:1], n: ($f | length)}
+            elif ($l | test("^#{1,2}(\\s|$)")) then
+              .in = ($l | test("^##\\s+Status\\s*$"; "i"))
             elif .in then .lines += [$l]
             else . end)
-        | [.lines[]
-           | match("^\\s*- /code-review \\(agent ([^)]+)\\): (approved|changes requested|blockers) on ([0-9a-fA-F]{7,40})(\\s|$)")
-           | {agent: (.captures[0].string | ascii_downcase), verdict: .captures[1].string, sha: (.captures[2].string | ascii_downcase)}
-           | select(.sha as $sha | $head | startswith($sha))]
-        | reduce .[] as $r ({}; .[$r.agent] = $r.verdict)
-        | "\([.[] | select(. == "approved")] | length) \([.[] | select(. != "approved")] | length)"),
+        | [.lines[] | select(test("^\\s*[-*+]\\s*/code-review\\b"; "i"))
+           | if test("^\\s*- /code-review( \\(agent [^)]+\\))?: pending\\.?\\s*$"; "i") then empty
+             else (capture("^\\s*- /code-review( \\(agent [^)]+\\))?: (?<v>approved|changes requested|blockers) on (?<sha>[0-9a-f]{7,40})\\.?\\s*$"; "i")
+                   // {v: "unparsed", sha: ""})
+             end
+           | {v: (.v | ascii_downcase), sha: (.sha | ascii_downcase)}]
+        | ([.[] | select(.v != "unparsed" and (.sha as $sha | $head | startswith($sha)))] | last | .v // "none"),
+          ([.[] | select(.v == "unparsed")] | length | tostring)),
       .title
     ] | join("\u001f")' |
   sort -n |
-  while IFS="$sep" read -r number state checks reviews title; do
-    approved=${reviews% *}
-    open=${reviews#* }
-    if [ "$approved" -lt 2 ] || [ "$open" -gt 0 ]; then
+  while IFS="$sep" read -r number state checks verdict unparsed title; do
+    if [ "$verdict" != "approved" ]; then
       next="Agents"
     elif [ "$state" = "draft" ]; then
       next="You"
-    elif [ "$checks" = "pass" ] || [ "$checks" = "-" ]; then
+    elif [ "$checks" = "pass" ]; then
       next="Merge"
     else
       next="CI"
     fi
+    reviews="0/1"
+    [ "$verdict" = "approved" ] && reviews="1/1"
     flag=""
-    [ "$open" -gt 0 ] && flag="  <- $open review(s) want changes"
-    printf '%-6s %-6s %-8s %-8s %-7s %s%s\n' "#$number" "$state" "$checks" "$approved/2" "$next" "$title" "$flag"
+    case "$verdict" in
+      "changes requested"|blockers) flag="  <- $verdict" ;;
+    esac
+    [ "$unparsed" -gt 0 ] && flag="$flag  <- $unparsed unparsed /code-review line(s)"
+    printf '%-6s %-6s %-8s %-8s %-7s %s%s\n' "#$number" "$state" "$checks" "$reviews" "$next" "$title" "$flag"
   done
