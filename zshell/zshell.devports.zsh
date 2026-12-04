@@ -5,13 +5,15 @@
 # checks, the latest commit and a URL. Inside a git repo it shows the
 # servers running from that repo's worktrees, sorted by PR number, with
 # rows without an open PR last. Outside one it lists every server by
-# port, without the PR columns. On a terminal it clears the screen, leads
-# with the worktree, sorts PRs by how close they are to merging, and fits
-# the screen width: the port links to its URL, and the commit shrinks or
-# goes before the worktree is clipped. There it also shows whether each
-# PR is rebased and curated, and who it's waiting on, with PRs waiting on
-# you first. --wide keeps every column, and --watch redraws the table
-# every 60 seconds, or every N with --watch N.
+# port, with the PR columns only when -R names a repo. On a terminal it
+# clears the screen, leads with the worktree, sorts PRs by how close they
+# are to merging, and fits the screen width: the port links to its URL,
+# and the commit shrinks or goes before the worktree is clipped. There it
+# also shows whether each PR is rebased and curated, and who it's
+# waiting on, with PRs waiting on you first. --wide keeps every column,
+# and --watch redraws the table every 60 seconds, or every N with
+# --watch N.
+
 DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--no-clear] [--wide] [--watch [seconds]]"
 
 # Prints owner/repo for a GitHub remote URL, either SSH or HTTPS.
@@ -52,13 +54,14 @@ devports_clip() {
 
 
 # Prints the table, header first. Takes show_pr, use_color, tty, fit,
-# cols, repo, repo_common_dir and main_worktree, and returns 1 when the
-# GitHub lookup failed, after printing the table without PR details.
+# cols, repo, repo_common_dir, main_worktree and the remote that points
+# at repo (empty for none), and returns 1 when the GitHub lookup failed,
+# after printing the table without PR details.
 devports_table() {
   emulate -L zsh
 
   local -i show_pr=$1 use_color=$2 tty=$3 fit=$4 cols=$5
-  local repo="$6" repo_common_dir="$7" main_worktree="$8"
+  local repo="$6" repo_common_dir="$7" main_worktree="$8" remote="$9"
   local -i failed=0
 
   # Empty when color is off, so the same printf serves both modes.
@@ -75,19 +78,20 @@ devports_table() {
   # merged ones, and carry draft/ready, their base branch (for a stacked
   # PR, the PR below it) and a one-word check summary: fail beats running
   # beats pass; no checks at all leaves it blank. On a terminal, CURATED
-  # needs the curated label and jordanleven's newest curate-commits
+  # needs the curated label and the viewer's newest curate-commits
   # comment naming the head, and NEXT reads the body's latest
   # /code-review line on the head. REBASED compares each open PR with its
-  # base branch's tip on origin, so that's fetched first.
+  # base branch's tip on the remote for repo, so that's fetched first.
   local -i show_review=$(( tty && show_pr ))
   local -A prs pr_states pr_bases pr_checks pr_curated pr_verdicts
   local line pulls
   local -a fields
   if (( show_pr ))
   then
-    (( show_review )) && git fetch --quiet origin 2>/dev/null
+    (( show_review )) && [[ -n $remote ]] && git fetch --quiet "$remote" 2>/dev/null
     if pulls=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -f query='
       query($owner: String!, $name: String!) {
+        viewer { login }
         repository(owner: $owner, name: $name) {
           merged: pullRequests(states: MERGED, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
             nodes { number headRefOid }
@@ -96,7 +100,7 @@ devports_table() {
             nodes {
               number headRefOid isDraft baseRefName body
               labels(first: 20) { nodes { name } }
-              comments(last: 20) { nodes { author { login } body } }
+              comments(last: 100) { nodes { author { login } body } }
               commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
                 nodes { __typename ... on CheckRun { status conclusion } ... on StatusContext { state } }
               } } } } }
@@ -104,13 +108,14 @@ devports_table() {
           }
         }
       }' --jq '
-      (.data.repository.merged.nodes[] | "merged \(.headRefOid) \(.number)"),
+      .data.viewer.login as $me
+      | (.data.repository.merged.nodes[] | "merged \(.headRefOid) \(.number)"),
       (.data.repository.open.nodes[] | .headRefOid as $head
       | [.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]? | if .__typename == "StatusContext"
         then (if .state == "SUCCESS" then "pass" elif (.state == "PENDING" or .state == "EXPECTED") then "running" else "fail" end)
         else (if .status != "COMPLETED" then "running" elif (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED") then "pass" else "fail" end)
         end] as $c
-      | ([.comments.nodes[] | select(.author.login == "jordanleven" and ((.body | split("\n")[0] | rtrimstr("\r")) == "<!-- curate-commits -->"))] | last | .body // ""
+      | ([.comments.nodes[] | select(.author.login == $me and ((.body | split("\n")[0] | rtrimstr("\r")) == "<!-- curate-commits -->"))] | last | .body // ""
          | [capture("Curated for main at (?<sha>[0-9a-f]{7,40})\\.").sha] | first // "") as $curated_sha
       | ([.labels.nodes[].name] | index("curated")) as $labeled
       | ([(.body // "") | split("\n")[] | capture("^\\s*- /code-review(?: \\(agent [^)]*\\))?: (?<verdict>approved|changes requested|blockers) on (?<sha>[0-9a-f]{7,40})"; "i")
@@ -173,7 +178,9 @@ devports_table() {
   # is as wide as its widest value, and the port links to its URL. To fit
   # the screen the commit shrinks to 18, then goes, and last the worktree
   # is clipped; --wide keeps every column and adds the URL.
-  # fixed_width is everything before the commit, with spaces.
+  # fixed_width is everything before the commit, with spaces. Off a
+  # terminal a "merged #NNNNN" label overflows its 12-wide cell; that's
+  # left alone, since scripts parse that layout.
   local -i name_width=26 port_width=6 pr_width=12 commit_width=46 show_commit=1 fixed_width
   local -i show_url=$(( ! fit ))
   local ellipsis=""
@@ -196,9 +203,10 @@ devports_table() {
     if (( fit ))
     then
       fixed_width=$(( name_width + 1 + port_width + (show_pr ? pr_width + 16 : 0) + 23 * show_review ))
-      (( fixed_width + 1 + commit_width > cols )) && commit_width=$(( cols - fixed_width - 1 ))
-      if (( commit_width < 18 ))
+      if (( cols - fixed_width - 1 >= 18 ))
       then
+        (( fixed_width + 1 + commit_width > cols )) && commit_width=$(( cols - fixed_width - 1 ))
+      else
         show_commit=0
         (( fixed_width > cols )) && name_width=$(( name_width - fixed_width + cols ))
         (( name_width < 4 )) && name_width=4
@@ -252,13 +260,13 @@ devports_table() {
     pr=${prs[$sha]:--}
     state=${pr_states[$sha]}
     checks=${pr_checks[$sha]}
-    # Who an open PR waits on: CI while a ready PR's checks aren't
-    # passing; else Agents until the latest /code-review line on its head
+    # Who an open PR waits on: CI while a ready PR's checks are running
+    # or failing; else Agents until the latest /code-review line on its head
     # approves; then You for a draft and Merge for a ready PR.
     next=
     if (( show_review )) && [[ $pr == \#* ]]
     then
-      if [[ $state == ready && $checks != pass ]]
+      if [[ $state == ready && $checks == (running|fail) ]]
       then
         next=CI
       elif [[ ${pr_verdicts[$sha]} != approved ]]
@@ -323,9 +331,10 @@ devports_table() {
       row_color=${c[dim]}
     fi
     # Yes when the head has every commit on its base's tip; blank when
-    # the base isn't on origin or the row has no open PR.
+    # no remote points at repo, the base isn't on it, or the row has no
+    # open PR.
     rebased_col=$(printf '%-7s' "")
-    if (( show_review )) && [[ $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..origin/${pr_bases[$sha]}" 2>/dev/null)
+    if (( show_review )) && [[ -n $remote && $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..$remote/${pr_bases[$sha]}" 2>/dev/null)
     then
       if (( behind == 0 ))
       then
@@ -368,6 +377,7 @@ devports_list() {
   local repo=""
   local repo_common_dir=""
   local main_worktree=""
+  local remote=""
 
   while (( $# ))
   do
@@ -413,18 +423,28 @@ devports_list() {
   fi
 
   # Inside a repo, only its worktrees' servers are listed, and its origin
-  # names the GitHub repo unless -R says otherwise.
+  # names the GitHub repo unless -R says otherwise. REBASED uses the
+  # remote whose URL names that repo, if any.
+  local candidate
   if repo_common_dir=$(devports_git_common_dir "$PWD")
   then
     main_worktree=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
     [[ -z $repo ]] && repo=$(devports_github_repo "$(git remote get-url origin 2>/dev/null)")
+    for candidate in ${(f)"$(git remote 2>/dev/null)"}
+    do
+      if [[ ${(L)$(devports_github_repo "$(git remote get-url "$candidate" 2>/dev/null)")} == ${(L)repo} ]]
+      then
+        remote=$candidate
+        break
+      fi
+    done
   fi
   [[ -z $repo ]] && show_pr=0
 
   local warning="devports: couldn't load PRs for $repo from gh, so the PR columns are empty"
   if (( ! tty ))
   then
-    devports_table $show_pr $use_color 0 0 0 "$repo" "$repo_common_dir" "$main_worktree" || print -u2 "$warning"
+    devports_table $show_pr $use_color 0 0 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" || print -u2 "$warning"
     return 0
   fi
 
@@ -437,7 +457,7 @@ devports_list() {
   then
     cols=${COLUMNS:-$(tput cols 2>/dev/null)}
     (( cols > 0 )) || cols=80
-    table=$(devports_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree")
+    table=$(devports_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" "$remote")
     local -i failed=$?
     (( clear )) && print -n $'\e[H\e[2J'
     print -r -- "$table"
@@ -458,7 +478,7 @@ devports_list() {
     do
       cols=${COLUMNS:-$(tput cols 2>/dev/null)}
       (( cols > 0 )) || cols=80
-      if table=$(devports_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" 2>/dev/null)
+      if table=$(devports_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" "$remote" 2>/dev/null)
       then
         last_table=$table
         updated=$(date +%H:%M:%S)
