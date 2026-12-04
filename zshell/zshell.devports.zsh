@@ -9,7 +9,8 @@
 # sorts PRs by how close they are to merging, and fits the screen width:
 # the port links to its URL, the worktree shows in the PR column of rows
 # without an open PR, and the commit shrinks or goes. There it also shows
-# whether each PR is rebased on its base. --wide keeps every column.
+# whether each PR is rebased and curated, and who it's waiting on, with
+# PRs waiting on you first. --wide keeps every column.
 
 DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--no-clear] [--wide]"
 
@@ -144,18 +145,48 @@ devports_list() {
   fi
 
   # On a terminal, REBASED compares each open PR with its base branch's
-  # tip on origin, so fetch it once first.
-  local -i show_rebased=$(( tty && show_pr ))
-  (( show_rebased )) && git fetch --quiet origin 2>/dev/null
+  # tip on origin, so fetch it once first. CURATED and NEXT come from one
+  # GraphQL query over the open PRs. CURATED needs the curated label and
+  # jordanleven's newest curate-commits comment naming the head; NEXT
+  # counts the body's /code-review lines on the head.
+  local -i show_review=$(( tty && show_pr ))
+  local -A pr_curated pr_approvals pr_blockers
+  local reviews
+  if (( show_review ))
+  then
+    git fetch --quiet origin 2>/dev/null
+    reviews=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -f query='
+      query($owner: String!, $name: String!) {
+        repository(owner: $owner, name: $name) {
+          pullRequests(states: OPEN, first: 100) {
+            nodes { headRefOid body labels(first: 20) { nodes { name } } comments(last: 20) { nodes { author { login } body } } }
+          }
+        }
+      }' --jq '
+      .data.repository.pullRequests.nodes[] | .headRefOid as $head
+      | ([.comments.nodes[] | select(.author.login == "jordanleven" and ((.body | split("\n")[0] | rtrimstr("\r")) == "<!-- curate-commits -->"))] | last | .body // ""
+         | [capture("Curated for main at (?<sha>[0-9a-f]{7,40})\\.").sha] | first // "") as $curated_sha
+      | ([.labels.nodes[].name] | index("curated")) as $labeled
+      | [(.body // "") | split("\n")[] | capture("^\\s*- /code-review \\(agent [^)]*\\): (?<verdict>approved|changes requested|blockers) on (?<sha>[0-9a-f]{7,40})")
+         | select(.sha as $sha | $head | startswith($sha))] as $reviews
+      | "\($head) \(if $labeled != null and ($curated_sha | length) > 0 and ($head | startswith($curated_sha)) then "yes" else "no" end) \([$reviews[] | select(.verdict == "approved")] | length) \([$reviews[] | select(.verdict != "approved")] | length)"' 2>/dev/null)
+    for line in ${(f)reviews}
+    do
+      fields=(${=line})
+      pr_curated[$fields[1]]=$fields[2]
+      pr_approvals[$fields[1]]=$fields[3]
+      pr_blockers[$fields[1]]=$fields[4]
+    done
+  fi
 
   # Off a terminal, or with --wide, every column keeps its full width so
   # scripts get a stable layout. On one, the port links to its URL and,
   # with PR columns, the worktree moves into the PR column; then the
-  # commit shrinks to 18 and goes. fixed_width is everything before the
-  # commit, with spaces.
+  # commit shrinks to 18 and goes, and last the PR column shrinks.
+  # fixed_width is everything before the commit, with spaces.
   local -i name_width=26 pr_width=12 commit_width=46 show_commit=1 cols
   local -i show_url=$(( ! fit )) show_name=$(( ! fit || ! show_pr ))
-  local -i fixed_width=$(( show_pr ? 38 + 8 * show_rebased : 33 ))
+  local -i fixed_width=$(( show_pr ? 38 + 23 * show_review : 33 ))
   local ellipsis=""
   if (( fit ))
   then
@@ -171,6 +202,8 @@ devports_list() {
       show_commit=0
       (( ! show_pr && fixed_width > cols )) && name_width=$(( cols - 7 ))
       (( name_width < 8 )) && name_width=8
+      (( show_pr && fixed_width > cols )) && pr_width=$(( pr_width - fixed_width + cols ))
+      (( pr_width < 8 )) && pr_width=8
     fi
   fi
 
@@ -178,7 +211,7 @@ devports_list() {
   header=$(printf '%-6s' PORT)
   (( show_name )) && header+=$(printf " %-${name_width}s" WORKTREE)
   (( show_pr )) && header+=$(printf " %-${pr_width}s %-6s %-7s" PR STATUS CHECKS)
-  (( show_rebased )) && header+=' REBASED'
+  (( show_review )) && header+=' REBASED CURATED NEXT  '
   (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
   (( show_url )) && header+=" URL"
   # Home and erase, not \e[3J, so scrollback survives.
@@ -186,8 +219,8 @@ devports_list() {
   print -r -- "${c[bold]}$header${c[reset]}"
 
   local -A seen
-  local pid cwd port root name sha subject pr key group state checks behind
-  local port_col name_col commit_col pr_col state_col checks_col rebased_col url row_color row
+  local pid cwd port root name sha subject pr key group state checks behind next
+  local port_col name_col commit_col pr_col state_col checks_col rebased_col curated_col next_col url row_color row
   for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
     cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
@@ -229,10 +262,24 @@ devports_list() {
       pr=${prs[$sha]:--}
       state=${pr_states[$sha]}
       checks=${pr_checks[$sha]}
-      # Sort key: on a terminal, a readiness group (ready before draft,
-      # then pass or no checks, running, fail; no open PR last); then the
-      # open PR number, else a large number so "-" and merged rows sort
-      # last; then the port.
+      # Who an open PR waits on: CI or Merge once it's ready, else You
+      # with two approvals on its head and nothing requested, else Agents.
+      next=
+      if (( show_review )) && [[ $pr == \#* ]]
+      then
+        if [[ $state == ready ]]
+        then
+          [[ $checks == (running|fail) ]] && next=CI || next=Merge
+        elif [[ -n ${pr_approvals[$sha]} ]]
+        then
+          (( pr_approvals[$sha] >= 2 && pr_blockers[$sha] == 0 )) && next=You || next=Agents
+        fi
+      fi
+
+      # Sort key: on a terminal, a readiness group (PRs waiting on you,
+      # then ready before draft, then pass or no checks, running, fail; no
+      # open PR last); then the open PR number, else a large number so "-"
+      # and merged rows sort last; then the port.
       key=999999
       group=0
       if [[ $pr == \#* ]]
@@ -244,6 +291,7 @@ devports_list() {
           [[ $checks == running ]] && group=2
           [[ $checks == fail ]] && group=3
           [[ $state == draft ]] && (( group += 3 ))
+          [[ $next == You ]] && group=0
         fi
       else
         (( tty )) && group=7
@@ -287,7 +335,7 @@ devports_list() {
       # Yes when the head has every commit on its base's tip; blank when
       # the base isn't on origin or the row has no open PR.
       rebased_col=$(printf '%-7s' "")
-      if (( show_rebased )) && [[ $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..origin/${pr_bases[$sha]}" 2>/dev/null)
+      if (( show_review )) && [[ $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..origin/${pr_bases[$sha]}" 2>/dev/null)
       then
         if (( behind == 0 ))
         then
@@ -296,10 +344,21 @@ devports_list() {
           rebased_col="${c[red]}$(printf '%-7s' No)${c[reset]}"
         fi
       fi
+      curated_col=$(printf '%-7s' "")
+      case ${pr_curated[$sha]} in
+        yes) curated_col="${c[green]}$(printf '%-7s' Yes)${c[reset]}" ;;
+        no) curated_col="${c[red]}$(printf '%-7s' No)${c[reset]}" ;;
+      esac
+      next_col=$(printf '%-6s' "$next")
+      case $next in
+        You) next_col="${c[bold]}${c[cyan]}$next_col${c[reset]}" ;;
+        Merge) next_col="${c[green]}$next_col${c[reset]}" ;;
+        CI) [[ $checks == fail ]] && next_col="${c[red]}$next_col${c[reset]}" || next_col="${c[yellow]}$next_col${c[reset]}" ;;
+      esac
       row=$port_col
       (( show_name )) && row+=" $name_col"
       row+=" $pr_col $state_col $checks_col"
-      (( show_rebased )) && row+=" $rebased_col"
+      (( show_review )) && row+=" $rebased_col $curated_col $next_col"
       (( show_commit )) && row+=" $commit_col"
       (( show_url )) && row+=" $url"
       printf '%d %06d %05d\t%s%s%s\n' $group $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
