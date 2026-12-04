@@ -19,7 +19,9 @@
 #   - is missing on disk (reported; ask the user before running
 #     `git worktree prune`, which acts on every worktree)
 #   - has a process running in it (dev server, test run, agent shell)
-#   - is on the head of an open PR
+#   - is on an open PR's head or behind it (its HEAD is an ancestor of
+#     an open PR's head, e.g. the implementer's worktree after another
+#     agent pushed on top), or is named pr-<n>-* for an open PR <n>
 #   - has commits that no remote branch or merged PR contains. --apply
 #     first runs `git fetch --prune` on each remote, and only remotes
 #     that fetched count; the PR remote must fetch. Dry runs use the
@@ -123,7 +125,7 @@ fi
 # a squash merge deleted the branch. Merged heads this clone has also
 # cover commits from before a squash merge or a force push.
 load_pr_heads() {
-  if ! open_heads=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.[].headRefOid') ||
+  if ! open_prs=$(gh pr list --state open --limit 1000 --json number,headRefOid,baseRefOid --jq '.[] | "\(.number) \(.headRefOid) \(.baseRefOid)"') ||
     ! merged_heads=$(gh pr list --state merged --limit 1000 --json headRefOid --jq '.[].headRefOid'); then
     echo "Couldn't list PRs with gh, so nothing was swept." >&2
     exit 1
@@ -131,6 +133,38 @@ load_pr_heads() {
   local_merged=$(printf '%s\n' $merged_heads | git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }')
 }
 load_pr_heads
+
+# Is this worktree on or behind an open PR's head, or named for one?
+# Prints the reason. Commits already on the PR's base don't count, or a
+# worktree at main's tip would match every PR. Fails closed: if git can't
+# tell (e.g. a head or base isn't in this clone), the worktree is kept.
+open_pr_reason() {
+  local path=$1 head=$2 name number pr_head base rc
+  name=${path##*/}
+  while read -r number pr_head base; do
+    [ -n "$number" ] || continue
+    case "$name" in "pr-$number-"*) echo "open PR #$number"; return 0 ;; esac
+    [ -n "$head" ] || continue
+    if [ "$head" = "$pr_head" ]; then echo "open PR #$number head"; return 0; fi
+    rc=0
+    git merge-base --is-ancestor "$head" "$pr_head" 2>/dev/null || rc=$?
+    case "$rc" in
+      0)
+        rc=0
+        git merge-base --is-ancestor "$head" "$base" 2>/dev/null || rc=$?
+        case "$rc" in
+          0) ;;
+          1) echo "behind open PR #$number"; return 0 ;;
+          *) echo "can't check PR #$number"; return 0 ;;
+        esac
+        ;;
+      1) ;;
+      *) echo "can't check PR #$number"; return 0 ;;
+    esac
+  done <<<"$open_prs"
+  return 1
+}
+
 # Fail closed: if rev-list fails, the commits don't count as merged.
 merged_contains() {
   local out
@@ -218,7 +252,7 @@ is_locked() {
 }
 
 check() {
-  local path=$1 head=$2 locked=$3 main_checkout=$4 status ignored unpushed
+  local path=$1 head=$2 locked=$3 main_checkout=$4 status ignored unpushed reason
   if [ "$path" = "$main_checkout" ]; then
     echo "main checkout"
   elif [ ! -d "$path" ]; then
@@ -232,8 +266,8 @@ check() {
     echo "locked"
   elif has_process "$path"; then
     echo "process running"
-  elif [ -n "$head" ] && grep -qx "$head" <<<"$open_heads"; then
-    echo "open PR head"
+  elif reason=$(open_pr_reason "$path" "$head"); then
+    echo "$reason"
   elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not "${pushed_refs[@]}" 2>/dev/null); then
     echo "git error"
   elif [ -n "${unpushed:-}" ] && ! merged_contains "$head"; then
@@ -294,9 +328,9 @@ if [ "$apply" -eq 0 ]; then
       *) in_scope=$((in_scope + 1)) ;;
     esac
     if [ -n "$reason" ]; then
-      printf 'keep    %-18s %s\n' "$reason" "$path"
+      printf 'keep    %-22s %s\n' "$reason" "$path"
     else
-      printf 'remove  %-18s %s\n' "stale" "$path"
+      printf 'remove  %-22s %s\n' "stale" "$path"
       stale=$((stale + 1))
     fi
     i=$((i + 1))

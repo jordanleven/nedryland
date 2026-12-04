@@ -26,12 +26,14 @@ Actions minutes.
       create --draft --head <branch>` (`--head` is required from a
       detached worktree). Then it stops its dev server and renames its
       worktree to `pr-<n>-impl` (`git worktree unlock`, `git worktree
-      move`, lock again). The
+      move`, then `git worktree lock --reason "PR #<n>"`). It stays
+      locked until the housekeeper unlocks it after merge. The
       title is Title Case with no type prefix. The body is short (about
       250 words), with **Validation steps** near the top and a `##
       Status` section holding `- /code-review: pending` (see "Writing
-      agent briefs"). If the `pr-create` skill is installed, use it for
-      title and body style, but still state these rules in every brief.
+      agent briefs"). If the `pr-create` skill is installed, have the
+      implementer follow it for title and body style (see "Skills in
+      briefs"), but still state these rules in every brief.
       Implementers **never** mark a PR ready, even if their brief or
       their checks say it's done. After every PR an agent opens, check
       `gh pr view <pr> --json isDraft` yourself, and move it back with
@@ -49,8 +51,8 @@ Actions minutes.
         are fine), `changes requested`, or `blockers`.
       - Record it in the PR body's `## Status` section, replacing the
         `pending` line, exactly as `- /code-review: <verdict> on <sha>`.
-        Checks may parse these lines (jordanleven.com's PR-body check
-        requires one approval), so keep the format exact.
+        Checks may parse these lines (e.g. a PR-body check that requires
+        an approval), so keep the format exact.
 - [ ] **3. Fix.** Report the findings to the user (format below), asking
       only the decisions they raise. Send **one** fixer agent all the
       findings together, normally the implementer reused, working in
@@ -71,24 +73,25 @@ Actions minutes.
       fix changes something they'd see. See "Pushes after ready".
 - [ ] **6. Curated and rebased.** Before the user merges, the PR is
       rebased onto a freshly fetched `origin/<main>`, then curated, in
-      that order. Curating is an agent running the `curate-commits`
-      skill (Mode 2, "Curate for main"), which pushes only with the
-      user's approval. If the installed `curate-commits` marks PRs (a
-      `curated` label and a `<!-- curate-commits -->` comment naming the
-      head), check for that mark on the current head, and that the PR
-      is 0 commits behind its base; a `devports` command, if installed,
-      shows both as Curated and Rebased. Otherwise ask the user whether
-      it's curated. Any later push makes it stale: rebase and curate
-      again.
+      that order. Curating is an agent following the `curate-commits`
+      skill (Mode 2, "Curate for main"; see "Skills in briefs"), which
+      pushes only with the user's approval, and with this skill's
+      detached-worktree push form (see "Git safety"), not a bare push.
+      If the installed `curate-commits` marks PRs (a `curated` label and
+      a `<!-- curate-commits -->` comment naming the head), check for
+      that mark on the current head, and that the PR is 0 commits behind
+      its base; a `devports` command, if installed, shows both as
+      Curated and Rebased. Otherwise ask the user whether it's curated.
+      Any later push makes it stale: rebase and curate again.
 - [ ] **7. The user merges.** Never merge yourself.
 - [ ] **8. Clean up after merge or close.** Send a `housekeeper` agent
       on a cheaper model. It may stop processes running in that PR's
       worktrees even though another agent started them (the one
-      exception to "never stop processes you didn't start"), and removes
-      its worktrees: `pr-<n>-*` and `<branch>-impl`. It may unlock a lock
-      left by a finished agent of that PR. A worktree holding ignored
-      local files (e.g. `.env`) isn't removed; it lists those for the
-      user. See "Cleanup".
+      exception to "never stop processes you didn't start"), unlocks
+      them (including `pr-<n>-impl` and any lock left by a finished agent
+      of that PR), and removes them: `pr-<n>-*` and `<branch>-impl`. A
+      worktree holding ignored local files (e.g. `.env`) isn't removed;
+      it lists those for the user. See "Cleanup".
 
 **Pushes after ready.** There's no re-review after ready either.
 - Content changes (a CI fix, or changes the user asks for) go to an
@@ -224,9 +227,9 @@ Once, before the first brief:
   the top of the PR body (or in the template's own test plan section),
   implementers write 3–5 numbered, imperative steps, each with the full
   link to the exact page and what the reviewer should see there. Every
-  local link uses the project's default dev port, e.g.
-  `http://localhost:3000/<path>` for jordanleven.com, because the user
-  checks the branch out and runs it there. Never link an agent's dev
+  local link uses the project's default dev port (e.g.
+  `http://localhost:3000/<path>`), because the user checks the branch
+  out and runs it there. Never link an agent's dev
   server port. Above the steps goes the branch's preview or staging
   deploy URL, when there is one. For projects without pages (libraries,
   CLIs), each step gives the exact command to run and what should
@@ -241,6 +244,11 @@ Once, before the first brief:
   body to the template and send it to you; apply it with the `## Status`
   section and its lines exactly as they are. No PR goes ready without
   the template filled in.
+- **Skills in briefs.** Skills marked `disable-model-invocation: true`
+  (e.g. `curate-commits`, `pr-create`) can't be loaded by subagents. Tell
+  the agent to read and follow the skill's `SKILL.md` directly from its
+  directory (e.g. `~/.claude/skills/<name>/SKILL.md`) instead of
+  invoking it.
 - Say **"stop and wait"** explicitly when a step depends on someone else.
 - Agents touching the same files run one after another; independent ones
   run in parallel.
@@ -263,10 +271,14 @@ Once, before the first brief:
   always keeps locked worktrees.
 - Never work in the user's checkout, and never `git stash` (the stash is
   shared across worktrees).
-- Force pushes: `--force-with-lease=<branch>:<old-sha>`, pinned to the SHA
-  you expect. Add `--force-if-includes` only with git 2.30+ (check
-  `git --version`; macOS's `/usr/bin/git` may be newer than the one on
-  PATH).
+- **Pushes from detached worktrees** always use this form, overriding
+  any bare `git push` in another skill: `git push
+  --force-with-lease=<branch>:<old-sha> origin
+  "${SHA}:refs/heads/<branch>"`, with the lease pinned to the SHA you
+  expect (drop `--force-with-lease` for a new branch or a fast-forward).
+  The `curate-commits` update in #9 does this itself once it lands.
+  Add `--force-if-includes` only with git 2.30+ (check `git --version`;
+  macOS's `/usr/bin/git` may be newer than the one on PATH).
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
   and ask the user to approve it or run `! ssh-add`.
@@ -278,12 +290,14 @@ Once, before the first brief:
 - **At task end,** agents stop their own servers, with no exceptions:
   Validation steps link the default dev port, which the user runs
   themselves. Agents unlock their worktree and remove it, except the
-  implementer's `pr-<n>-impl`, which stays (unlocked) for fixes until
-  the PR merges or closes. Put this in every brief.
+  implementer's `pr-<n>-impl`, which stays locked (reason `PR #<n>`)
+  for fixes until the housekeeper unlocks it after the PR merges or
+  closes. Put this in every brief.
 - **When a PR merges or closes,** the housekeeper stops processes
   running in its worktrees (allowed for it alone, though it didn't
-  start them) and removes its worktrees, `pr-<n>-*` and `<branch>-impl`.
-  It may unlock a lock left by a finished agent of that PR. A worktree
+  start them), unlocks them (including `pr-<n>-impl` and any lock left
+  by a finished agent of that PR), and removes its worktrees, `pr-<n>-*`
+  and `<branch>-impl`. A worktree
   that still holds ignored local files (e.g. `.env`) isn't removed; the
   housekeeper lists it for the user.
 - **Periodic sweep.** Run `sweep-worktrees.sh`. It's a dry run by
@@ -295,14 +309,15 @@ Once, before the first brief:
     unless `--only <dir>` says otherwise, so the user's checkout and other
     tools' worktrees (e.g. an editor's or terminal's) are left alone.
   - It keeps a worktree that is locked, missing, has a process running
-    in it, is on an open PR's head, has commits no remote or merged PR
-    has, uncommitted or untracked files, ignored local files (e.g.
-    `.env`, databases or keys, even inside build directories), or was
-    modified in the last 30 minutes (skipping dirs git ignores). With
-    `--apply` it first fetches each remote with `--prune`, and only
-    remotes that fetched count as pushed; dry runs use existing refs. If
-    the PR remote's fetch, `gh`, `lsof` or `git worktree list` fails, it
-    stops without sweeping.
+    in it, is on or behind an open PR's head (but not already on its
+    base) or is named `pr-<n>-*` for an open PR, has commits no remote
+    or merged PR has, uncommitted or untracked files, ignored local
+    files (e.g. `.env`, databases or keys, even inside build
+    directories), or was modified in the last 30 minutes (skipping dirs
+    git ignores). With `--apply` it first fetches each remote with
+    `--prune`, and only remotes that fetched count as pushed; dry runs
+    use existing refs. If the PR remote's fetch, `gh`, `lsof` or `git
+    worktree list` fails, it stops without sweeping.
   - `--apply` backs up `git worktree list --porcelain` and removes the
     approved paths that are still stale, without `--force`. It doesn't
     run `git worktree prune`, which would touch worktrees outside its
