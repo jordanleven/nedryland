@@ -12,6 +12,8 @@ Start by asking the user which mode to use:
 
 Wait for the user's answer, then follow the instructions for that mode below.
 
+Both modes use scripts bundled with this skill. Run them from the repo being curated, calling them by this skill's base directory: the path Claude Code printed as "Base directory for this skill: <path>" when the skill loaded. If no such line was printed, use `~/.claude/skills/curate-commits`, or `~/.codex/skills/curate-commits` if that does not exist. `<skill base dir>` below means that directory.
+
 ---
 
 ## Mode 1: Regular curation
@@ -62,12 +64,14 @@ The plan must list every commit currently on the branch and the proposed action 
 
 #### 3. Execute after approval
 
-Once the user approves the plan, record the branch's remote SHA for the push in step 7, then rebase:
+Once the user approves the plan, record the remote SHA for the push in step 7, then rebase:
 
 ```
-git rev-parse @{u}
+"<skill base dir>/lease.sh"
 git rebase -i main
 ```
+
+`lease.sh` checks that the branch already contains everything on its upstream, then prints the upstream SHA. If it fails, stop: the remote has commits the branch lacks, and the user must decide how to bring them in before curating. If it prints nothing, the branch has no upstream yet, and the push will create one.
 
 Apply the approved operations. When resolving merge conflicts during rebase, ask: *"How would I have made this change had the preceding commits already been in place?"*
 
@@ -122,13 +126,13 @@ Use the Conventional Commits format:
 
 #### 7. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, use the remote SHA you recorded in step 3:
+**Do not push unless the user explicitly asks you to.** When asked, push with the SHA `lease.sh` printed in step 3, or with no argument if it printed nothing:
 
 ```
-git push --force-with-lease=<branch>:<recorded-remote-sha>
+"<skill base dir>/push.sh" <recorded-remote-sha>
 ```
 
-**Never use `--force` alone.** A lease pinned to the remote SHA you recorded before rebasing is the only acceptable way to push: it rejects the push if anyone has pushed to the branch since then, preventing you from silently overwriting their work. Do not use a bare `--force-with-lease` either, since a background fetch can quietly move what it compares against. Add `--force-if-includes` only on git 2.30 or later, since older git rejects it as an unknown option and pushes nothing. With a pinned SHA it adds no protection, so the commands here leave it out.
+Do not push any other way. See [Pushing safely](#pushing-safely).
 
 This mode only pushes. It never comments on the PR or labels it: the `curated` mark is for history that is ready for main, which only Mode 2 produces.
 
@@ -185,12 +189,14 @@ The plan must list every commit currently on the branch, grouped by the proposed
 
 #### 3. Execute after approval
 
-Once the user approves, record the branch's remote SHA for the push in step 5, then rebase:
+Once the user approves, record the remote SHA for the push in step 5, then rebase:
 
 ```
-git rev-parse @{u}
+"<skill base dir>/lease.sh"
 git rebase -i main
 ```
+
+`lease.sh` checks that the branch already contains everything on its upstream, then prints the upstream SHA. If it fails, stop: the remote has commits the branch lacks, and the user must decide how to bring them in before curating. If it prints nothing, the branch has no upstream yet, and the push will create one.
 
 Apply the approved operations. When resolving merge conflicts during rebase, ask: *"How would I have made this change had the preceding commits already been in place?"*
 
@@ -223,15 +229,13 @@ When squashing multiple commits into one, write a unified message that captures 
 
 #### 5. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR with the bundled script, passing the remote SHA you recorded in step 3. Run it from the repo being curated, and call the script by this skill's base directory, the path Claude Code printed as "Base directory for this skill: <path>" when the skill loaded:
+**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR with the SHA `lease.sh` printed in step 3, or with no argument if it printed nothing:
 
 ```
 "<skill base dir>/mark-curated.sh" <recorded-remote-sha>
 ```
 
-Do not push any other way in this mode, and do not split the push from the marking. See [Mark the PR as curated](#mark-the-pr-as-curated) for what the script does.
-
-**Never use `--force` alone.** A lease pinned to the remote SHA you recorded before rebasing is the only acceptable way to push: it rejects the push if anyone has pushed to the branch since then, preventing you from silently overwriting their work. Do not use a bare `--force-with-lease` either, since a background fetch can quietly move what it compares against. Add `--force-if-includes` only on git 2.30 or later, since older git rejects it as an unknown option and pushes nothing. With a pinned SHA it adds no protection, so the commands here leave it out.
+Do not push any other way in this mode, and do not split the push from the marking. See [Pushing safely](#pushing-safely) and [Mark the PR as curated](#mark-the-pr-as-curated).
 
 #### 6. Summarize the result
 
@@ -239,16 +243,26 @@ After curating, output a summary of the final commit list (one line per commit) 
 
 ---
 
+## Pushing safely
+
+Both modes push through `push.sh`, which `mark-curated.sh` also calls.
+
+- **Never use `--force` alone, or a bare `--force-with-lease`.** A background fetch can move what a bare lease compares against, so it can overwrite a collaborator's work.
+- **With an upstream,** `push.sh` pushes to the upstream's remote and branch explicitly, with `--force-with-lease=refs/heads/<upstream branch>:<recorded SHA>`. The push is rejected if anyone has pushed since `lease.sh` ran. `lease.sh` already refused to record a SHA the branch does not contain, so the lease never covers a commit the rebase dropped.
+- **Without an upstream,** `push.sh` runs `git push -u <remote> HEAD`, using `remote.pushDefault` or `origin`. There is nothing to overwrite, so it needs no lease.
+- **The commands do not use `--force-if-includes`.** The pinned lease already gives the protection it adds, and git before 2.30 rejects it as an unknown option and pushes nothing.
+
 ## Mark the PR as curated
 
 Only Mode 2 does this. `mark-curated.sh` runs these steps in order:
 
-1. **Pushes** with `--force-with-lease=<branch>:<recorded-remote-sha>`. If the push fails, nothing else runs.
-2. **Finds the branch's open PR.** If there is none, it stops quietly. A merged or closed PR from an earlier use of the branch name is never marked.
-3. **Posts the marker comment** with the new head SHA. If the PR already has a marker comment from this account, it edits that one instead of adding another. A repo Action waits at most 60 seconds after a push for this comment, which is why the push and the comment share one script.
-4. **Adds the `curated` label** last, creating the label first if the repo does not have it. Labeling after the comment means the Action never sees the label without a matching comment.
+1. **Checks `gh` auth.** If `gh api user` fails, the script stops before pushing.
+2. **Pushes** through `push.sh`. If the push fails, nothing else runs.
+3. **Finds the branch's open PR** from this repo. If there is none, it stops quietly. Merged or closed PRs from an earlier use of the branch name, and PRs from forks with the same branch name, are never marked.
+4. **Posts the marker comment** with the new head SHA. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains. It reads only the PR's first 100 comments. A repo Action waits at most 60 seconds after a push for this comment, which is why the push and the comment share one script.
+5. **Adds the `curated` label** last, creating or updating the label first with `gh label create --force`. Labeling after the comment means the Action never sees the label without a matching comment.
 
-If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked, and run the script again once the problem is fixed, with the new remote SHA (`git rev-parse @{u}`).
+If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked. Once the problem is fixed, run `"<skill base dir>/lease.sh"` again and pass its new SHA to `mark-curated.sh`.
 
 ### Rules
 
