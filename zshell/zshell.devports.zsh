@@ -155,7 +155,7 @@ devports_list() {
   # commit, with spaces.
   local -i name_width=26 pr_width=12 commit_width=46 show_commit=1 cols
   local -i show_url=$(( ! fit )) show_name=$(( ! fit || ! show_pr ))
-  local -i fixed_width=$(( show_pr ? 38 + 11 * show_rebased : 33 ))
+  local -i fixed_width=$(( show_pr ? 38 + 8 * show_rebased : 33 ))
   local ellipsis=""
   if (( fit ))
   then
@@ -178,7 +178,7 @@ devports_list() {
   header=$(printf '%-6s' PORT)
   (( show_name )) && header+=$(printf " %-${name_width}s" WORKTREE)
   (( show_pr )) && header+=$(printf " %-${pr_width}s %-6s %-7s" PR STATUS CHECKS)
-  (( show_rebased )) && header+=$(printf ' %-10s' REBASED)
+  (( show_rebased )) && header+=' REBASED'
   (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
   (( show_url )) && header+=" URL"
   # Home and erase, not \e[3J, so scrollback survives.
@@ -284,16 +284,16 @@ devports_list() {
       else
         row_color=${c[dim]}
       fi
-      # Commits on the base's tip that the head lacks; blank when the base
-      # isn't on origin or the row has no open PR.
-      rebased_col=$(printf '%-10s' "")
+      # Yes when the head has every commit on its base's tip; blank when
+      # the base isn't on origin or the row has no open PR.
+      rebased_col=$(printf '%-7s' "")
       if (( show_rebased )) && [[ $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..origin/${pr_bases[$sha]}" 2>/dev/null)
       then
         if (( behind == 0 ))
         then
-          rebased_col="${c[green]}$(printf '%-10s' Yes)${c[reset]}"
+          rebased_col="${c[green]}$(printf '%-7s' Yes)${c[reset]}"
         else
-          rebased_col="${c[yellow]}$(printf '%-10s' "Behind $behind")${c[reset]}"
+          rebased_col="${c[red]}$(printf '%-7s' No)${c[reset]}"
         fi
       fi
       row=$port_col
