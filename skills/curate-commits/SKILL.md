@@ -247,11 +247,12 @@ After curating, output a summary of the final commit list (one line per commit) 
 
 Both modes push through `push.sh`, which `mark-curated.sh` also calls. `lease.sh`, `push.sh` and `mark-curated.sh` all source `destination.sh`, so they agree on where the push goes.
 
-- **The destination is the branch's push destination, not its upstream.** It is `@{push}`, which follows `branch.<name>.pushRemote`, `remote.pushDefault` and `push.default`. A branch made with `git checkout -b feat origin/main` has `origin/main` as its upstream, and pushing there would rewrite main. If `@{push}` does not resolve, the destination is a branch of the same name on `branch.<name>.pushRemote`, `remote.pushDefault` or `origin`.
-- **The default branch is never a destination.** The scripts refuse, and push nothing, if the destination is the repo's default branch (from `gh repo view`, then `<remote>/HEAD`). If neither names it, they refuse `main` and `master`.
-- **`lease.sh` runs before the rebase.** It fetches the destination branch, so its check is not stale, then checks that the branch contains everything on it, then prints its SHA. It fails if the fetch fails or the remote has commits the branch lacks; the user must decide how to bring them in before curating. If it prints nothing, the destination does not exist yet: pass no SHA, and the push creates it.
+- **The destination is the branch's push destination, not its upstream.** It is `@{push}`, which follows `branch.<name>.pushRemote`, `remote.pushDefault` and `push.default`. A branch made with `git checkout -b feat origin/main` has `origin/main` as its upstream, and pushing there would rewrite main. If `@{push}` does not resolve, the destination is a branch of the same name on `branch.<name>.pushRemote`, `remote.pushDefault` or `origin`. Whether the destination exists is asked of the remote with `git ls-remote`, never read from the local tracking ref, which can be stale or, in a single-branch clone, missing.
+- **The default branch is never a destination.** The scripts refuse, and push nothing, if the destination is the branch GitHub reports as default (`gh repo view HOST/OWNER/REPO`) or the branch the remote's `HEAD` points at. If neither is known, they refuse `main` and `master`.
+- **`lease.sh` runs before the rebase.** If the remote has the destination branch, it fetches it into the tracking ref (creating the ref if needed) and prints its SHA, but only if that SHA is in the branch's history or in the branch's reflog. The reflog case covers curating again after an earlier curation that was never pushed, the same check `--force-if-includes` makes. It fails if the fetch fails or the remote has commits the branch never had; the user must bring them in before curating. If it prints nothing, the remote has no such branch yet: pass no SHA, and the push creates it.
 - **With a destination,** `push.sh` pushes there explicitly, with `--force-with-lease=refs/heads/<branch>:<recorded SHA>`. The push is rejected if anyone has pushed since `lease.sh` ran, and the lease never covers a commit the rebase dropped.
-- **Without one,** `push.sh` runs `git push -u <remote> HEAD:refs/heads/<current branch>`. It does not force, so git rejects it if that branch already exists with other commits.
+- **Without one,** `push.sh` runs `git push <remote> HEAD:refs/heads/<current branch>`, adding `-u` only if the branch has no upstream, so a triangular setup keeps tracking its base. It does not force, so git rejects it if someone created that branch first.
+- **The SHA must be a full object name,** 40 hex characters, or 64 in a SHA-256 repo.
 - **Never use `--force` alone, or a bare `--force-with-lease`.** A background fetch can move what a bare lease compares against, so it can overwrite a collaborator's work.
 - **The commands do not use `--force-if-includes`.** The pinned lease already gives the protection it adds, and git before 2.30 rejects it as an unknown option and pushes nothing.
 - **Errors are explicit.** A detached HEAD, a remote with no URL or a missing SHA stops the script with a message, never silently.
@@ -260,7 +261,7 @@ Both modes push through `push.sh`, which `mark-curated.sh` also calls. `lease.sh
 
 Only Mode 2 does this. `mark-curated.sh` runs these steps in order:
 
-1. **Checks `gh` auth.** If `gh api user` fails, the script stops before pushing.
+1. **Checks for `jq` and `gh` auth.** If either is missing, the script stops before pushing.
 2. **Pushes** through `push.sh`. If the push fails, nothing else runs.
 3. **Finds the open PR whose head is exactly where it pushed:** the destination branch name, from a head repo owned by the push remote's owner. That matches fork PRs pushed through a triangular setup, and skips someone else's fork PR with the same branch name. Merged or closed PRs are never marked. If there is no match, it prints `No open PR for <owner>:<branch>; pushed but not marked.` and exits 0. Tell the user.
 4. **Posts the marker comment** with the new head SHA. It reads every page of comments. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains.
@@ -274,7 +275,7 @@ If any GitHub call fails after the push (auth, network, rate limits), the script
 "<skill base dir>/mark-curated.sh" --mark-only
 ```
 
-`--mark-only` checks gh auth, then marks the current head, but only if HEAD is exactly the tip of the remote branch. Otherwise it stops without marking anything.
+`--mark-only` checks gh auth, then marks the current head, but only if HEAD is exactly the tip of the remote branch, as `git ls-remote` reports it. Otherwise it stops without marking anything.
 
 ### Rules
 

@@ -6,24 +6,31 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$script_dir/destination.sh"
 marker='<!-- curate-commits -->'
 
+mark_only=false
+[ "${1:-}" != "--mark-only" ] || mark_only=true
+
 fail() {
+  if $mark_only; then
+    curate_die "$1. The PR is not marked as curated. Fix the problem, then run: $0 --mark-only"
+  fi
   curate_die "$1. The branch is pushed, but the PR is not marked as curated. Fix the problem, then run: $0 --mark-only"
 }
 
-# Check gh auth before pushing, so a bad login stops before the remote changes.
+# Check tools and gh auth before pushing, so a problem stops before the
+# remote changes.
+command -v jq >/dev/null || curate_die "jq is required. Nothing was pushed"
 me=$(gh api user --jq .login) || curate_die "Could not read the gh user. Nothing was pushed"
 [ -n "$me" ] || curate_die "gh returned an empty user. Nothing was pushed"
 
 curate_resolve_dest
 
-if [ "${1:-}" = "--mark-only" ]; then
+if $mark_only; then
   # Recovery after a failed marking: mark the head that is already pushed.
+  # curate_resolve_dest read dest_sha from the remote with ls-remote.
   [ $# -eq 1 ] || curate_die "Usage: $0 --mark-only"
-  [ -n "$dest_ref" ] ||
-    curate_die "${cur_branch} has no push destination yet. Nothing was marked"
-  remote_sha=$(git ls-remote "$dest_remote" "refs/heads/${dest_branch}" | cut -f 1) ||
-    curate_die "Could not read ${dest_remote}/${dest_branch}. Nothing was marked"
-  [ "$remote_sha" = "$(git rev-parse HEAD)" ] ||
+  [ -n "$dest_sha" ] ||
+    curate_die "${dest_remote}/${dest_branch} does not exist on the remote. Nothing was marked"
+  [ "$dest_sha" = "$(git rev-parse HEAD)" ] ||
     curate_die "HEAD is not the tip of ${dest_remote}/${dest_branch}. Nothing was marked"
 else
   "$script_dir/push.sh" "$@"
@@ -38,10 +45,12 @@ fi
 slug=$(curate_remote_slug "$dest_remote") ||
   fail "Could not read the owner of remote ${dest_remote}"
 head_owner=$(printf '%s' "${slug%%/*}" | tr '[:upper:]' '[:lower:]')
-pr=$(gh pr list --head "$dest_branch" --state open \
-  --json number,headRefName,headRepositoryOwner \
-  --jq "[.[] | select(.headRefName == \"${dest_branch}\" and (.headRepositoryOwner.login | ascii_downcase) == \"${head_owner}\")][0].number // empty") ||
+prs=$(gh pr list --head "$dest_branch" --state open \
+  --json number,headRefName,headRepositoryOwner) ||
   fail "Could not look up the PR for ${dest_branch}"
+pr=$(printf '%s' "$prs" | jq -r --arg branch "$dest_branch" --arg owner "$head_owner" \
+  '[.[] | select(.headRefName == $branch and (.headRepositoryOwner.login | ascii_downcase) == $owner)][0].number // empty') ||
+  fail "Could not read the PR list for ${dest_branch}"
 if [ -z "$pr" ]; then
   echo "No open PR for ${head_owner}:${dest_branch}; pushed but not marked."
   exit 0
@@ -51,12 +60,12 @@ head_sha=$(git rev-parse HEAD)
 body=$(printf '%s\nCurated for main at %s.' "$marker" "$head_sha")
 
 # Every page of comments, so a marker past the first 100 is still found.
-# Each page prints "<created_at> <id>" lines; sorting them merges the pages,
-# newest first.
-ids=$(gh api --paginate "repos/{owner}/{repo}/issues/${pr}/comments?per_page=100" \
-  --jq ".[] | select(.user.login == \"${me}\" and (.body | startswith(\"${marker}\"))) | \"\(.created_at) \(.id)\"") ||
+# --paginate prints one JSON array per page; jq -s merges them. Newest first.
+pages=$(gh api --paginate "repos/{owner}/{repo}/issues/${pr}/comments?per_page=100") ||
   fail "Could not list comments on PR #${pr}"
-ids=$(printf '%s\n' "$ids" | sed '/^$/d' | sort -r | cut -d ' ' -f 2)
+ids=$(printf '%s' "$pages" | jq -rs --arg me "$me" --arg marker "$marker" \
+  'add // [] | map(select(.user.login == $me and (.body | startswith($marker)))) | sort_by(.created_at) | reverse | .[].id') ||
+  fail "Could not read the comments on PR #${pr}"
 newest_id=$(printf '%s\n' "$ids" | head -n 1)
 
 if [ -n "$newest_id" ]; then

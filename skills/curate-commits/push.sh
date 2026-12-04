@@ -8,19 +8,25 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 curate_resolve_dest
 curate_refuse_default
 
-if [ -z "$dest_ref" ]; then
-  if [ $# -ne 0 ]; then
-    curate_die "Usage: $0 (the branch has no push destination yet, so pass no SHA)"
+if [ -z "$dest_sha" ]; then
+  [ $# -eq 0 ] ||
+    curate_die "${dest_remote}/${dest_branch} does not exist on the remote, so pass no SHA. If lease.sh printed one, the branch was deleted since: run lease.sh again"
+  # Nothing to overwrite, so no lease, and no --force: git rejects the push
+  # if someone creates the branch first. Set an upstream only if there is
+  # none, so a triangular setup keeps tracking its base branch.
+  if git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+    git push "$dest_remote" "HEAD:refs/heads/${dest_branch}"
+  else
+    git push -u "$dest_remote" "HEAD:refs/heads/${dest_branch}"
   fi
-  # Nothing to overwrite, so no lease. Without --force, git rejects the push
-  # if the remote branch exists and has commits this branch lacks.
-  git push -u "$dest_remote" "HEAD:refs/heads/${dest_branch}"
   exit 0
 fi
 
-if [ $# -ne 1 ] || ! printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; then
-  curate_die "Usage: $0 <expected-remote-sha> (the 40-character SHA lease.sh printed before the rebase)"
+if [ $# -ne 1 ]; then
+  curate_die "Usage: $0 <expected-remote-sha> (the SHA lease.sh printed before the rebase). If lease.sh printed nothing, ${dest_remote}/${dest_branch} was created since: run lease.sh again"
 fi
+curate_is_sha "$1" ||
+  curate_die "Usage: $0 <expected-remote-sha>. '$1' is not a full SHA"
 
 git push "$dest_remote" "HEAD:refs/heads/${dest_branch}" \
   --force-with-lease="refs/heads/${dest_branch}:$1"
