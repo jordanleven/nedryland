@@ -17,11 +17,12 @@
 #     `git worktree prune`, which acts on every worktree)
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on the head of an open PR
-#   - has commits that no remote branch or merged PR contains
+#   - has commits that no remote branch or merged PR contains (after a
+#     `git fetch --all --prune`)
 #   - has uncommitted or untracked files
-#   - has ignored files other than dependencies and build output (e.g.
-#     .env files, local databases, keys), since removing a worktree
-#     deletes its ignored files
+#   - has ignored local files (e.g. .env files, local databases, keys,
+#     even inside build output), since removing a worktree deletes its
+#     ignored files
 #   - was modified in the last 30 minutes (an agent may be mid-task)
 # Everything else is stale. With --apply, the worktree list is backed up
 # first and the stale worktrees are removed.
@@ -54,7 +55,8 @@ real_path() {
     rest="/${p##*/}$rest"
     p=${p%/*}
   done
-  printf '%s%s' "$(cd "${p:-/}" && pwd -P)" "$rest"
+  p=$(cd "${p:-/}" && pwd -P)
+  printf '%s%s' "${p%/}" "$rest"
 }
 only="$(real_path "$only")"
 only="${only%/}/"
@@ -67,16 +69,20 @@ if ! command -v lsof >/dev/null; then
   echo "lsof isn't available, so nothing was swept." >&2
   exit 1
 fi
-if ! open_heads=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.[].headRefOid'); then
-  echo "Couldn't list open PRs with gh, so nothing was swept." >&2
+# Drop remote-tracking refs for deleted branches, so commits only they
+# held don't count as pushed.
+if ! git fetch --all --prune --quiet; then
+  echo "Couldn't fetch with --prune, so nothing was swept." >&2
   exit 1
 fi
-# Merged PRs' heads count as pushed, even after a squash merge deleted
-# the branch.
-if ! merged_heads=$(gh pr list --state merged --limit 1000 --json headRefOid --jq '.[].headRefOid'); then
-  echo "Couldn't list merged PRs with gh, so nothing was swept." >&2
+# Open PRs' heads are kept. Merged PRs' heads count as pushed, even after
+# a squash merge deleted the branch.
+if ! pr_heads=$(gh pr list --state all --limit 1000 --json headRefOid,state --jq '.[] | "\(.state) \(.headRefOid)"'); then
+  echo "Couldn't list PRs with gh, so nothing was swept." >&2
   exit 1
 fi
+open_heads=$(awk '$1 == "OPEN" { print $2 }' <<<"$pr_heads")
+merged_heads=$(awk '$1 == "MERGED" { print $2 }' <<<"$pr_heads")
 
 # Merged heads this clone has, so commits from before a squash merge or a
 # force push still count as merged.
@@ -88,13 +94,16 @@ merged_contains() {
   [ -z "$(git rev-list -n 1 "$1" --not --remotes $local_merged)" ]
 }
 
-# Every process's cwd, once. This shell has one, so an empty list means
-# lsof failed.
-process_cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || true
-if [ -z "$process_cwds" ]; then
-  echo "lsof couldn't list processes, so nothing was swept." >&2
-  exit 1
-fi
+# Every process's cwd. This shell has one, so an empty list means lsof
+# failed.
+load_process_cwds() {
+  process_cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || true
+  if [ -z "$process_cwds" ]; then
+    echo "lsof couldn't list processes, so nothing was swept." >&2
+    exit 1
+  fi
+}
+load_process_cwds
 
 # Ignored paths that are safe to lose: dependencies, caches and output.
 disposable='^!! (.*/)?(node_modules|dist|build|out|coverage|\.next|\.nuxt|\.output|\.turbo|\.cache|\.vite|\.parcel-cache|test-results|playwright-report|__pycache__|\.pytest_cache|\.venv|venv|target|\.DS_Store|[^/]*\.log)/?$'
@@ -110,14 +119,16 @@ has_process() {
 }
 
 # Ignored output dirs show up whole (`!! build/`), so look inside them for
-# env files and keys before calling them disposable.
+# env files, keys and local databases before calling them disposable.
 has_secrets() {
   local path=$1 entry dir
   while IFS= read -r entry; do
     dir=${entry#!! }
     case "$dir" in */) ;; *) continue ;; esac
     case "$dir" in node_modules/|*/node_modules/) continue ;; esac
-    if [ -n "$(find "$path/$dir" \( -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' \) -print 2>/dev/null | head -n 1)" ]; then
+    if [ -n "$(find "$path/$dir" \( -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name '*.p12' -o -name '*.p8' \
+      -o -name '*.sqlite*' -o -name '*.db' -o -name 'credentials*' -o -name 'id_rsa*' -o -name 'id_ed25519*' -o -name '.npmrc' \) \
+      -print 2>/dev/null | head -n 1)" ]; then
       return 0
     fi
   done <<<"$2"
@@ -214,6 +225,7 @@ echo "Backed up the worktree list to $backup"
 # No --force: git refuses tracked and untracked changes. It still deletes
 # ignored files, so check each worktree again right before removing it.
 # No `git worktree prune`: it would act on worktrees outside <dir> too.
+load_process_cwds
 for path in "${stale[@]}"; do
   reason=$(check "$path" "$(git -C "$path" rev-parse -q --verify HEAD || true)" 0 "$main_checkout")
   if [ -n "$reason" ]; then
