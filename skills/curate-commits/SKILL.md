@@ -223,10 +223,10 @@ When squashing multiple commits into one, write a unified message that captures 
 
 #### 5. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR with the bundled script, passing the remote SHA you recorded in step 3:
+**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR with the bundled script, passing the remote SHA you recorded in step 3. Run it from the repo being curated, and call the script by this skill's base directory, the path Claude Code printed as "Base directory for this skill: <path>" when the skill loaded:
 
 ```
-./skills/curate-commits/mark-curated.sh <recorded-remote-sha>
+"<skill base dir>/mark-curated.sh" <recorded-remote-sha>
 ```
 
 Do not push any other way in this mode, and do not split the push from the marking. See [Mark the PR as curated](#mark-the-pr-as-curated) for what the script does.
