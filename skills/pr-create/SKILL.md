@@ -23,32 +23,35 @@ Open a pull request for the current branch.
 3. **Fill out the PR body:**
    - If a template exists, keep every section unless the template marks it optional, and fill each with real content from the commits and diff. Delete optional sections that don't apply. If a required section doesn't apply, say why in one sentence (e.g. "No UI changes, so no screenshots."). Never leave placeholders or write a bare "N/A".
    - If no template exists, write a body that covers: what changed and why.
-   - Include **How to review** (see Rules): near the top, or, if the template has a test plan or "how to test" section, in that section wherever it sits, rather than adding a second one.
+   - Include **Validation steps** (see Rules): near the top, or, if the template has a test plan or "how to test" section, in that section wherever it sits, rather than adding a second one.
+   - If the template has a review status line, keep it exactly in this form, since checks parse it: `- /code-review: <approved | changes requested | blockers> on <sha>` (or `pending` before the review).
+   - Never mention commit curation in the body; that's tracked with a label and a comment.
 
-4. **Push the branch,** so the remote has every local commit:
+4. **Push the branch,** so the remote has every local commit. If you're on the default branch, stop and ask: a PR needs its own branch.
    - On a branch: `git push -u origin HEAD`
-   - From a detached HEAD (e.g. a detached worktree): use the branch name you were given, or pick one in the repo's naming style that `git ls-remote --heads origin <branch>` shows is free. Then run `git push origin HEAD:refs/heads/<branch>`.
+   - From a detached HEAD (e.g. a detached worktree): use the branch name you were given, or pick one in the repo's naming style. Check it with `git ls-remote --heads origin <branch>`: if it exists and isn't an ancestor of HEAD, or already has a PR, stop and ask. Then run `git push origin HEAD:refs/heads/<branch>`.
+   - In a fork, push to the remote `gh` uses for your fork instead of `origin`.
 
-5. **Open the PR as a draft**, unless the user (or a skill that called this one) asked for a ready PR. Write the body to a file outside the repo first (e.g. from `mktemp`), so backticks and `$()` in it aren't run by the shell and the file can't be committed:
+5. **Open the PR as a draft**, unless the user (or a skill that called this one) asked for a ready PR. Write the body to a file outside the repo first (e.g. from `mktemp`) and keep it, so backticks and `$()` in it aren't run by the shell and the file can't be committed. Pass the title in single quotes for the same reason (write a `'` in it as `'\''`):
 
    ```
-   gh pr create --draft --title "<title>" --body-file <body-file>
+   gh pr create --draft --title '<title>' --body-file <body-file>
    ```
 
-   From a detached HEAD, also pass `--head <branch>`.
+   From a detached HEAD, also pass `--head <branch>`. If the repo doesn't support drafts, open it without `--draft` and tell the user. Note the PR number from the URL gh prints.
 
-6. **Add preview links that appear later.** If the project has preview deploys, check the PR's comments once (`gh pr view <number> --comments`). If a preview URL is there, add it and its page links to How to review with `gh api repos/{owner}/{repo}/pulls/<number> -X PATCH -F body=@<file>` (`gh pr edit` can exit non-zero on a deprecation warning even when it worked). If it isn't there yet, don't wait: tell the user it can be added later.
+6. **Add preview links that appear later.** Preview deploys usually post a minute or two after the PR opens. Check the PR's comments (`gh pr view <number> --comments`) once now; if there's no preview yet, tell the user it can be added later rather than waiting. To add it, edit the full body file from step 5 and send the whole body with `gh api repos/{owner}/{repo}/pulls/<number> -X PATCH -F body=@<file>`, which replaces the body (`gh pr edit` can exit non-zero on a deprecation warning even when it worked).
 
 7. **Output the PR URL** so the user can review it. If it opened as a draft, say so (`gh pr ready <number>` marks it ready).
 
 ## Rules
 
 - **Required sections get real content.** If a section asks for a test plan, write one based on what actually changed. If it asks for context, provide it from the commits.
-- **Keep it short:** aim for about 250 words for a typical PR. The reviewer has the diff, so don't narrate it: no lists of files or classes, and no test counts that CI or coverage bots already post. Required template sections, How to review, and content a calling skill asks for (such as a list of dependency updates) come first; trim everything else to fit.
-- **How to review** lists, when they exist:
-  - the branch's preview or staging deploy URL;
-  - the local dev server URL, only if a server for this branch is running now (for the user; reviewers coming in cold can't open it);
-  - 3–5 numbered things to check (fewer for a trivial change), each with the exact page link. For projects without pages (libraries, CLIs, config), give the exact commands or steps to try instead.
+- **Keep it short:** aim for about 250 words for a typical PR. The reviewer has the diff, so don't narrate it: no lists of files or classes, and no test counts that CI or coverage bots already post. Required template sections, Validation steps, and content a calling skill asks for (such as a list of dependency updates) come first; trim everything else to fit.
+- **Validation steps** are 3–5 numbered, imperative steps for the reviewer (fewer for a trivial change). Each gives the full link to the exact page and what they should see there.
+  - Local links always use the project's default dev server port (e.g. `http://localhost:3000/<path>`): the user checks the branch out and runs it there. Never link an agent's dev server port.
+  - If the branch has a preview or staging deploy, list its URL above the steps.
+  - For projects without pages (libraries, CLIs, config), each step gives the exact command or action to try and what should happen.
 
-  Never invent a URL. If there's no preview and no dev server, leave those lines out.
+  Never invent a URL.
 - The body should be written for a reviewer who has no prior context — assume they are coming in cold.
