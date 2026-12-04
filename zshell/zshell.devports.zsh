@@ -8,8 +8,8 @@
 # port, without the PR columns. On a terminal it clears the screen,
 # sorts PRs by how close they are to merging, and fits the screen width:
 # the port links to its URL, the worktree shows in the PR column of rows
-# without an open PR, and the commit shrinks or goes. --wide keeps every
-# column.
+# without an open PR, and the commit shrinks or goes. There it also shows
+# whether each PR is rebased on its base. --wide keeps every column.
 
 DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--no-clear] [--wide]"
 
@@ -112,8 +112,9 @@ devports_list() {
   # `--search <sha>`, which also hits any PR that merely contains the
   # commit, e.g. a PR stacked on top). Open PRs win over merged ones, and
   # carry draft/ready and a one-word check summary: fail beats running
-  # beats pass; no checks at all leaves it blank.
-  local -A prs pr_states pr_checks
+  # beats pass; no checks at all leaves it blank. They also carry their
+  # base branch, which for a stacked PR is the PR below it.
+  local -A prs pr_states pr_bases pr_checks
   local line merged_prs open_prs
   local -a fields
   if (( show_pr ))
@@ -126,29 +127,35 @@ devports_list() {
     do
       prs[${line%% *}]=${line#* }
     done
-    open_prs=$(gh pr list -R "$repo" --state open --limit 200 --json number,headRefOid,isDraft,statusCheckRollup --jq '
+    open_prs=$(gh pr list -R "$repo" --state open --limit 200 --json number,headRefOid,isDraft,baseRefName,statusCheckRollup --jq '
       .[] | [.statusCheckRollup[]? | if .__typename == "StatusContext"
         then (if .state == "SUCCESS" then "pass" elif (.state == "PENDING" or .state == "EXPECTED") then "running" else "fail" end)
         else (if .status != "COMPLETED" then "running" elif (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED") then "pass" else "fail" end)
         end] as $c
-      | "\(.headRefOid) #\(.number) \(if .isDraft then "draft" else "ready" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)"' 2>/dev/null)
+      | "\(.headRefOid) #\(.number) \(if .isDraft then "draft" else "ready" end) \(.baseRefName) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)"' 2>/dev/null)
     for line in ${(f)open_prs}
     do
       fields=(${=line})
       prs[$fields[1]]=$fields[2]
       pr_states[$fields[1]]=$fields[3]
-      pr_checks[$fields[1]]=$fields[4]
+      pr_bases[$fields[1]]=$fields[4]
+      pr_checks[$fields[1]]=$fields[5]
     done
   fi
+
+  # On a terminal, REBASED compares each open PR with its base branch's
+  # tip on origin, so fetch it once first.
+  local -i show_rebased=$(( tty && show_pr ))
+  (( show_rebased )) && git fetch --quiet origin 2>/dev/null
 
   # Off a terminal, or with --wide, every column keeps its full width so
   # scripts get a stable layout. On one, the port links to its URL and,
   # with PR columns, the worktree moves into the PR column; then the
-  # commit shrinks to 20 and goes. fixed_width is everything before the
+  # commit shrinks to 18 and goes. fixed_width is everything before the
   # commit, with spaces.
   local -i name_width=26 pr_width=12 commit_width=46 show_commit=1 cols
   local -i show_url=$(( ! fit )) show_name=$(( ! fit || ! show_pr ))
-  local -i fixed_width=$(( show_pr ? 38 : 33 ))
+  local -i fixed_width=$(( show_pr ? 38 + 11 * show_rebased : 33 ))
   local ellipsis=""
   if (( fit ))
   then
@@ -159,7 +166,7 @@ devports_list() {
     (( ${#ellipsis} == 1 )) || ellipsis="..."
     (( show_pr )) && pr_width=16
     (( fixed_width + 47 > cols )) && commit_width=$(( cols - fixed_width - 1 ))
-    if (( commit_width < 20 ))
+    if (( commit_width < 18 ))
     then
       show_commit=0
       (( ! show_pr && fixed_width > cols )) && name_width=$(( cols - 7 ))
@@ -171,6 +178,7 @@ devports_list() {
   header=$(printf '%-6s' PORT)
   (( show_name )) && header+=$(printf " %-${name_width}s" WORKTREE)
   (( show_pr )) && header+=$(printf " %-${pr_width}s %-6s %-7s" PR STATUS CHECKS)
+  (( show_rebased )) && header+=$(printf ' %-10s' REBASED)
   (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
   (( show_url )) && header+=" URL"
   # Home and erase, not \e[3J, so scrollback survives.
@@ -178,8 +186,8 @@ devports_list() {
   print -r -- "${c[bold]}$header${c[reset]}"
 
   local -A seen
-  local pid cwd port root name sha subject pr key group state checks
-  local port_col name_col commit_col pr_col state_col checks_col url row_color row
+  local pid cwd port root name sha subject pr key group state checks behind
+  local port_col name_col commit_col pr_col state_col checks_col rebased_col url row_color row
   for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
     cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
@@ -276,9 +284,22 @@ devports_list() {
       else
         row_color=${c[dim]}
       fi
+      # Commits on the base's tip that the head lacks; blank when the base
+      # isn't on origin or the row has no open PR.
+      rebased_col=$(printf '%-10s' "")
+      if (( show_rebased )) && [[ $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..origin/${pr_bases[$sha]}" 2>/dev/null)
+      then
+        if (( behind == 0 ))
+        then
+          rebased_col="${c[green]}$(printf '%-10s' Yes)${c[reset]}"
+        else
+          rebased_col="${c[yellow]}$(printf '%-10s' "Behind $behind")${c[reset]}"
+        fi
+      fi
       row=$port_col
       (( show_name )) && row+=" $name_col"
       row+=" $pr_col $state_col $checks_col"
+      (( show_rebased )) && row+=" $rebased_col"
       (( show_commit )) && row+=" $commit_col"
       (( show_url )) && row+=" $url"
       printf '%d %06d %05d\t%s%s%s\n' $group $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
