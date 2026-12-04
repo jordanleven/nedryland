@@ -1,64 +1,62 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+curate_script=mark-curated.sh
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$script_dir/destination.sh"
 marker='<!-- curate-commits -->'
 
 fail() {
-  echo "mark-curated: $1. The branch is pushed, but the PR is not marked as curated. Fix the problem, then run: $0 --mark-only" >&2
-  exit 1
+  curate_die "$1. The branch is pushed, but the PR is not marked as curated. Fix the problem, then run: $0 --mark-only"
 }
 
 # Check gh auth before pushing, so a bad login stops before the remote changes.
-me=$(gh api user --jq .login) || { echo "mark-curated: Could not read the gh user. Nothing was pushed." >&2; exit 1; }
-if [ -z "$me" ]; then
-  echo "mark-curated: gh returned an empty user. Nothing was pushed." >&2
-  exit 1
-fi
+me=$(gh api user --jq .login) || curate_die "Could not read the gh user. Nothing was pushed"
+[ -n "$me" ] || curate_die "gh returned an empty user. Nothing was pushed"
 
-branch=$(git symbolic-ref --short HEAD)
+curate_resolve_dest
 
 if [ "${1:-}" = "--mark-only" ]; then
   # Recovery after a failed marking: mark the head that is already pushed.
-  if [ $# -ne 1 ]; then
-    echo "Usage: $0 --mark-only" >&2
-    exit 1
-  fi
-  if ! remote=$(git config --get "branch.${branch}.remote"); then
-    echo "mark-curated: ${branch} has no upstream. Nothing was marked." >&2
-    exit 1
-  fi
-  upstream_branch=$(git config --get "branch.${branch}.merge")
-  upstream_branch=${upstream_branch#refs/heads/}
-  remote_sha=$(git ls-remote "$remote" "refs/heads/${upstream_branch}" | cut -f 1)
-  if [ "$remote_sha" != "$(git rev-parse HEAD)" ]; then
-    echo "mark-curated: HEAD is not the tip of ${remote}/${upstream_branch}. Nothing was marked." >&2
-    exit 1
-  fi
+  [ $# -eq 1 ] || curate_die "Usage: $0 --mark-only"
+  [ -n "$dest_ref" ] ||
+    curate_die "${cur_branch} has no push destination yet. Nothing was marked"
+  remote_sha=$(git ls-remote "$dest_remote" "refs/heads/${dest_branch}" | cut -f 1) ||
+    curate_die "Could not read ${dest_remote}/${dest_branch}. Nothing was marked"
+  [ "$remote_sha" = "$(git rev-parse HEAD)" ] ||
+    curate_die "HEAD is not the tip of ${dest_remote}/${dest_branch}. Nothing was marked"
 else
   "$script_dir/push.sh" "$@"
-  upstream_branch=$(git config --get "branch.${branch}.merge")
-  upstream_branch=${upstream_branch#refs/heads/}
 fi
 
 # Post the marker comment right after the push: a repo Action waits at most
 # 60 seconds for it.
 
-pr=$(gh pr list --head "$upstream_branch" --state open --json number,isCrossRepository \
-  --jq '[.[] | select(.isCrossRepository | not)][0].number // empty') ||
-  fail "Could not look up the PR for ${upstream_branch}"
+# The PR whose head is exactly where the push went: same branch name, and a
+# head repo owned by the push remote's owner. A fork's PR from a branch with
+# the same name is someone else's.
+slug=$(curate_remote_slug "$dest_remote") ||
+  fail "Could not read the owner of remote ${dest_remote}"
+head_owner=$(printf '%s' "${slug%%/*}" | tr '[:upper:]' '[:lower:]')
+pr=$(gh pr list --head "$dest_branch" --state open \
+  --json number,headRefName,headRepositoryOwner \
+  --jq "[.[] | select(.headRefName == \"${dest_branch}\" and (.headRepositoryOwner.login | ascii_downcase) == \"${head_owner}\")][0].number // empty") ||
+  fail "Could not look up the PR for ${dest_branch}"
 if [ -z "$pr" ]; then
-  echo "No open PR for ${upstream_branch}; pushed but not marked."
+  echo "No open PR for ${head_owner}:${dest_branch}; pushed but not marked."
   exit 0
 fi
 
 head_sha=$(git rev-parse HEAD)
 body=$(printf '%s\nCurated for main at %s.' "$marker" "$head_sha")
 
-# Newest first.
-ids=$(gh api "repos/{owner}/{repo}/issues/${pr}/comments?per_page=100" \
-  --jq "[.[] | select(.user.login == \"${me}\" and (.body | startswith(\"${marker}\")))] | sort_by(.created_at) | reverse | .[].id") ||
+# Every page of comments, so a marker past the first 100 is still found.
+# Each page prints "<created_at> <id>" lines; sorting them merges the pages,
+# newest first.
+ids=$(gh api --paginate "repos/{owner}/{repo}/issues/${pr}/comments?per_page=100" \
+  --jq ".[] | select(.user.login == \"${me}\" and (.body | startswith(\"${marker}\"))) | \"\(.created_at) \(.id)\"") ||
   fail "Could not list comments on PR #${pr}"
+ids=$(printf '%s\n' "$ids" | sed '/^$/d' | sort -r | cut -d ' ' -f 2)
 newest_id=$(printf '%s\n' "$ids" | head -n 1)
 
 if [ -n "$newest_id" ]; then
@@ -74,9 +72,20 @@ for old_id in $(printf '%s\n' "$ids" | tail -n +2); do
     fail "Could not delete an older marker comment on PR #${pr}"
 done
 
-# Label last, so the label never appears without a matching comment.
-gh label create curated --force --color 0E8A16 --description "Commits curated for main" >/dev/null ||
-  fail "Could not create the curated label"
+# Label last, so the label never appears without a matching comment. Create
+# the label only when it is missing, so its color and description stay as
+# the repo set them.
+if ! label_err=$(gh api "repos/{owner}/{repo}/labels/curated" --silent 2>&1); then
+  case "$label_err" in
+    *"HTTP 404"*)
+      gh label create curated --color 0E8A16 --description "Commits curated for main" >/dev/null ||
+        fail "Could not create the curated label"
+      ;;
+    *)
+      fail "Could not check for the curated label: ${label_err}"
+      ;;
+  esac
+fi
 gh api -X POST "repos/{owner}/{repo}/issues/${pr}/labels" -f 'labels[]=curated' --silent ||
   fail "Could not add the curated label to PR #${pr}"
 

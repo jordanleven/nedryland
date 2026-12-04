@@ -1,27 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-branch=$(git symbolic-ref --short HEAD)
+curate_script=push.sh
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$script_dir/destination.sh"
 
-if ! git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+curate_resolve_dest
+curate_refuse_default
+
+if [ -z "$dest_ref" ]; then
   if [ $# -ne 0 ]; then
-    echo "Usage: $0 (the branch has no upstream, so pass no SHA)" >&2
-    exit 1
+    curate_die "Usage: $0 (the branch has no push destination yet, so pass no SHA)"
   fi
-  remote=$(git config --get remote.pushDefault || echo origin)
-  git push -u "$remote" HEAD
+  # Nothing to overwrite, so no lease. Without --force, git rejects the push
+  # if the remote branch exists and has commits this branch lacks.
+  git push -u "$dest_remote" "HEAD:refs/heads/${dest_branch}"
   exit 0
 fi
 
-if [ $# -ne 1 ] || [ -z "$1" ]; then
-  echo "Usage: $0 <expected-remote-sha> (the SHA lease.sh printed before the rebase)" >&2
-  exit 1
+if [ $# -ne 1 ] || ! printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; then
+  curate_die "Usage: $0 <expected-remote-sha> (the 40-character SHA lease.sh printed before the rebase)"
 fi
 
-expected_sha=$1
-remote=$(git config --get "branch.${branch}.remote")
-upstream_branch=$(git config --get "branch.${branch}.merge")
-upstream_branch=${upstream_branch#refs/heads/}
-
-git push "$remote" "HEAD:refs/heads/${upstream_branch}" \
-  --force-with-lease="refs/heads/${upstream_branch}:${expected_sha}"
+git push "$dest_remote" "HEAD:refs/heads/${dest_branch}" \
+  --force-with-lease="refs/heads/${dest_branch}:$1"

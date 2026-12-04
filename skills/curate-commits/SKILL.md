@@ -71,7 +71,7 @@ Once the user approves the plan, record the remote SHA for the push in step 7, t
 git rebase -i main
 ```
 
-`lease.sh` checks that the branch already contains everything on its upstream, then prints the upstream SHA. If it fails, stop: the remote has commits the branch lacks, and the user must decide how to bring them in before curating. If it prints nothing, the branch has no upstream yet, and the push will create one.
+If `lease.sh` fails, stop and tell the user why. See [Pushing safely](#pushing-safely) for what it checks and prints.
 
 Apply the approved operations. When resolving merge conflicts during rebase, ask: *"How would I have made this change had the preceding commits already been in place?"*
 
@@ -196,7 +196,7 @@ Once the user approves, record the remote SHA for the push in step 5, then rebas
 git rebase -i main
 ```
 
-`lease.sh` checks that the branch already contains everything on its upstream, then prints the upstream SHA. If it fails, stop: the remote has commits the branch lacks, and the user must decide how to bring them in before curating. If it prints nothing, the branch has no upstream yet, and the push will create one.
+If `lease.sh` fails, stop and tell the user why. See [Pushing safely](#pushing-safely) for what it checks and prints.
 
 Apply the approved operations. When resolving merge conflicts during rebase, ask: *"How would I have made this change had the preceding commits already been in place?"*
 
@@ -245,12 +245,16 @@ After curating, output a summary of the final commit list (one line per commit) 
 
 ## Pushing safely
 
-Both modes push through `push.sh`, which `mark-curated.sh` also calls.
+Both modes push through `push.sh`, which `mark-curated.sh` also calls. `lease.sh`, `push.sh` and `mark-curated.sh` all source `destination.sh`, so they agree on where the push goes.
 
+- **The destination is the branch's push destination, not its upstream.** It is `@{push}`, which follows `branch.<name>.pushRemote`, `remote.pushDefault` and `push.default`. A branch made with `git checkout -b feat origin/main` has `origin/main` as its upstream, and pushing there would rewrite main. If `@{push}` does not resolve, the destination is a branch of the same name on `branch.<name>.pushRemote`, `remote.pushDefault` or `origin`.
+- **The default branch is never a destination.** The scripts refuse, and push nothing, if the destination is the repo's default branch (from `gh repo view`, then `<remote>/HEAD`). If neither names it, they refuse `main` and `master`.
+- **`lease.sh` runs before the rebase.** It fetches the destination branch, so its check is not stale, then checks that the branch contains everything on it, then prints its SHA. It fails if the fetch fails or the remote has commits the branch lacks; the user must decide how to bring them in before curating. If it prints nothing, the destination does not exist yet: pass no SHA, and the push creates it.
+- **With a destination,** `push.sh` pushes there explicitly, with `--force-with-lease=refs/heads/<branch>:<recorded SHA>`. The push is rejected if anyone has pushed since `lease.sh` ran, and the lease never covers a commit the rebase dropped.
+- **Without one,** `push.sh` runs `git push -u <remote> HEAD:refs/heads/<current branch>`. It does not force, so git rejects it if that branch already exists with other commits.
 - **Never use `--force` alone, or a bare `--force-with-lease`.** A background fetch can move what a bare lease compares against, so it can overwrite a collaborator's work.
-- **With an upstream,** `push.sh` pushes to the upstream's remote and branch explicitly, with `--force-with-lease=refs/heads/<upstream branch>:<recorded SHA>`. The push is rejected if anyone has pushed since `lease.sh` ran. `lease.sh` already refused to record a SHA the branch does not contain, so the lease never covers a commit the rebase dropped.
-- **Without an upstream,** `push.sh` runs `git push -u <remote> HEAD`, using `remote.pushDefault` or `origin`. There is nothing to overwrite, so it needs no lease.
 - **The commands do not use `--force-if-includes`.** The pinned lease already gives the protection it adds, and git before 2.30 rejects it as an unknown option and pushes nothing.
+- **Errors are explicit.** A detached HEAD, a remote with no URL or a missing SHA stops the script with a message, never silently.
 
 ## Mark the PR as curated
 
@@ -258,9 +262,11 @@ Only Mode 2 does this. `mark-curated.sh` runs these steps in order:
 
 1. **Checks `gh` auth.** If `gh api user` fails, the script stops before pushing.
 2. **Pushes** through `push.sh`. If the push fails, nothing else runs.
-3. **Finds the branch's open PR** from this repo. If there is none, it prints `No open PR for <branch>; pushed but not marked.` and exits 0. Tell the user. Merged or closed PRs from an earlier use of the branch name, and PRs from forks with the same branch name, are never marked.
-4. **Posts the marker comment** with the new head SHA. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains. It reads only the PR's first 100 comments. A repo Action waits at most 60 seconds after a push for this comment, which is why the push and the comment share one script.
-5. **Adds the `curated` label** last, creating or updating the label first with `gh label create --force`. Labeling after the comment means the Action never sees the label without a matching comment.
+3. **Finds the open PR whose head is exactly where it pushed:** the destination branch name, from a head repo owned by the push remote's owner. That matches fork PRs pushed through a triangular setup, and skips someone else's fork PR with the same branch name. Merged or closed PRs are never marked. If there is no match, it prints `No open PR for <owner>:<branch>; pushed but not marked.` and exits 0. Tell the user.
+4. **Posts the marker comment** with the new head SHA. It reads every page of comments. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains.
+5. **Adds the `curated` label** last. It creates the label only when `repos/{owner}/{repo}/labels/curated` returns 404, so a repo's own color and description are kept.
+
+The order matters because of a race. In repos with a drop-label Action, such as jordanleven.com, every push triggers the Action, which waits up to 60 seconds for a marker comment naming the new head before it removes the `curated` label. The push and the comment share one script so the comment lands inside that window, and the comment goes before the label, so the Action finds a matching marker and the label survives.
 
 If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked. Once the problem is fixed, mark the PR without pushing again:
 
