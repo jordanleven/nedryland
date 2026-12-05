@@ -75,8 +75,13 @@ Actions minutes.
       rebased onto a freshly fetched `origin/<main>`, then curated, in
       that order. Curating is an agent following the `curate-commits`
       skill (Mode 2, "Curate for main"; see "Skills in briefs"), which
-      pushes only with the user's approval, and with this skill's
-      detached-worktree push form (see "Git safety"), not a bare push.
+      pushes only with the user's approval. The agent works in a
+      detached worktree, so it names the branch: if the installed
+      `curate-commits` ships push and mark scripts
+      (`~/.claude/skills/curate-commits/lease.sh`, `push.sh`,
+      `mark-curated.sh`), it uses them, passing `--branch <branch>` to
+      each; otherwise it pushes with the refspec form in "Git safety",
+      never a bare `git push`.
       If the installed `curate-commits` marks PRs (a `curated` label and
       a `<!-- curate-commits -->` comment naming the head), check for
       that mark on the current head, and that the PR is 0 commits behind
@@ -152,8 +157,10 @@ draft/ready state, CI result, REVIEWS (`1/1` when the last Status line
 on the current head is `approved`, else `0/1`) and NEXT: who it's
 waiting on. `Agents` (no approval on the head, or its last line is
 `changes requested` or `blockers`), `You` (draft and approved: ready for
-the user's look), `CI` (ready and approved, checks running, failing or
-not yet registered) or `Merge` (ready, approved, checks passing). It
+the user's look), `Merge` (ready, approved, and checks passing, or no
+checks registered and no `.github/workflows` on the base branch) or `CI`
+(ready and approved, checks running or failing, or none registered yet
+on a base branch that has workflows). It
 flags any `- /code-review` line it can't parse. `Merge` doesn't check
 curation; step 6 still applies. Run it before answering "what can I
 review?" and before every `gh pr ready`.
@@ -183,7 +190,9 @@ Once, before the first brief:
 - **Never implement.** Code, builds, test runs, investigations, rebases,
   restacks, conflict resolution and verification all go to agents.
   Nothing is too small. You may do trivial read-only coordination
-  yourself (`git status`, `gh pr checks`, `pr-status.sh`).
+  yourself (`git status`, `gh pr checks`, `pr-status.sh`, and
+  `sweep-worktrees.sh` dry runs). Anything that changes state, such as
+  `sweep-worktrees.sh --apply`, goes to an agent.
 - **Reuse agents** that already have the context (SendMessage) instead of
   spawning fresh ones. Name them for their job (`restacker`,
   `housekeeper`, `fix-123`).
@@ -245,7 +254,7 @@ Once, before the first brief:
   section and its lines exactly as they are. No PR goes ready without
   the template filled in.
 - **Skills in briefs.** Skills marked `disable-model-invocation: true`
-  (e.g. `curate-commits`, `pr-create`) can't be loaded by subagents. Tell
+  (e.g. `curate-commits`) can't be loaded by subagents. Tell
   the agent to read and follow the skill's `SKILL.md` directly from its
   directory (e.g. `~/.claude/skills/<name>/SKILL.md`) instead of
   invoking it.
@@ -276,8 +285,9 @@ Once, before the first brief:
   --force-with-lease=<branch>:<old-sha> origin
   "${SHA}:refs/heads/<branch>"`, with the lease pinned to the SHA you
   expect (drop `--force-with-lease` for a new branch or a fast-forward).
-  The `curate-commits` update in #9 does this itself once it lands.
-  Add `--force-if-includes` only with git 2.30+ (check `git --version`;
+  The one exception is a skill's own push script that takes the branch
+  explicitly (e.g. `curate-commits`' `push.sh --branch <branch>`; see
+  step 6). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
   macOS's `/usr/bin/git` may be newer than the one on PATH).
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
@@ -300,17 +310,19 @@ Once, before the first brief:
   and `<branch>-impl`. A worktree
   that still holds ignored local files (e.g. `.env`) isn't removed; the
   housekeeper lists it for the user.
-- **Periodic sweep.** Run `sweep-worktrees.sh`. It's a dry run by
-  default and shows keep or remove with a reason for each worktree. Dry
-  runs need no OK; show the user the list, get their OK, then pass only
-  the paths they approved: `--apply <path>...`. Each is checked again
-  right before removal.
+- **Periodic sweep.** You run `sweep-worktrees.sh` yourself; it's a dry
+  run by default, needs no OK, and shows keep or remove with a reason
+  for each worktree. Show the user the list and get their OK, then send
+  the `housekeeper` agent to run `sweep-worktrees.sh --apply <path>...`
+  with only the paths they approved. Each is checked again right before
+  removal.
   - It only looks under Claude's scratch root (`/tmp/claude-<uid>/`)
     unless `--only <dir>` says otherwise, so the user's checkout and other
     tools' worktrees (e.g. an editor's or terminal's) are left alone.
   - It keeps a worktree that is locked, missing, has a process running
     in it, is on or behind an open PR's head (but not already on its
-    base) or is named `pr-<n>-*` for an open PR, has commits no remote
+    base; heads the clone lacks, like fork PRs', are skipped) or is
+    named `pr-<n>-*` for an open PR, has commits no remote
     or merged PR has, uncommitted or untracked files, ignored local
     files (e.g. `.env`, databases or keys, even inside build
     directories), or was modified in the last 30 minutes (skipping dirs

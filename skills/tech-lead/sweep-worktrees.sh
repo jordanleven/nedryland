@@ -21,7 +21,9 @@
 #   - has a process running in it (dev server, test run, agent shell)
 #   - is on an open PR's head or behind it (its HEAD is an ancestor of
 #     an open PR's head, e.g. the implementer's worktree after another
-#     agent pushed on top), or is named pr-<n>-* for an open PR <n>
+#     agent pushed on top), or is named pr-<n>-* for an open PR <n>.
+#     Heads this clone doesn't have (e.g. fork PRs') are skipped here;
+#     the unpushed-commits check below still applies
 #   - has commits that no remote branch or merged PR contains. --apply
 #     first runs `git fetch --prune` on each remote, and only remotes
 #     that fetched count; the PR remote must fetch. Dry runs use the
@@ -44,6 +46,11 @@ while [ $# -gt 0 ]; do
     --apply)
       shift
       if [ $# -eq 0 ]; then echo "$usage" >&2; exit 1; fi
+      # Everything after --apply is a path, so an option there (e.g. a
+      # misplaced --only) is a mistake, not a worktree to remove.
+      for arg in "$@"; do
+        case "$arg" in --*) echo "$usage" >&2; exit 1 ;; esac
+      done
       apply=1
       approved=("$@")
       break
@@ -130,14 +137,18 @@ load_pr_heads() {
     echo "Couldn't list PRs with gh, so nothing was swept." >&2
     exit 1
   fi
+  # shellcheck disable=SC2086 # split into one SHA per line
   local_merged=$(printf '%s\n' $merged_heads | git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "commit" { print $1 }')
 }
 load_pr_heads
 
 # Is this worktree on or behind an open PR's head, or named for one?
 # Prints the reason. Commits already on the PR's base don't count, or a
-# worktree at main's tip would match every PR. Fails closed: if git can't
-# tell (e.g. a head or base isn't in this clone), the worktree is kept.
+# worktree at main's tip would match every PR. A PR head this clone
+# doesn't have (e.g. a fork PR's) is skipped: the worktree can't be shown
+# to be behind it, and the unpushed-commits check still keeps anything
+# not on a remote. Otherwise fails closed: if git can't tell (e.g. the
+# base isn't in this clone), the worktree is kept.
 open_pr_reason() {
   local path=$1 head=$2 name number pr_head base rc
   name=${path##*/}
@@ -146,6 +157,7 @@ open_pr_reason() {
     case "$name" in "pr-$number-"*) echo "open PR #$number"; return 0 ;; esac
     [ -n "$head" ] || continue
     if [ "$head" = "$pr_head" ]; then echo "open PR #$number head"; return 0; fi
+    git cat-file -e "$pr_head^{commit}" 2>/dev/null || continue
     rc=0
     git merge-base --is-ancestor "$head" "$pr_head" 2>/dev/null || rc=$?
     case "$rc" in
@@ -191,7 +203,8 @@ disposable_dirs="node_modules dist build out coverage .next .nuxt .output .turbo
 # Dependency dirs hold third-party keys and certs, so the secrets scan
 # skips them.
 dependency_dirs="node_modules .venv venv target"
-disposable="^!! (.*/)?($(printf '%s\n' $disposable_dirs | sed 's/\./\\./g' | paste -sd '|' -)|\.DS_Store|[^/]*\.log)/?$"
+# shellcheck disable=SC2086 # split into one dir per line
+disposable="^!!(.*/)?($(printf '%s\n' $disposable_dirs | sed 's/\./\\./g' | paste -sd '|' -)|\.DS_Store|[^/]*\.log)/?$"
 
 # Escape a path for find's -path, which treats * ? [ ] and \ as a glob.
 glob_escape() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }

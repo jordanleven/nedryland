@@ -19,10 +19,11 @@
 #   Agents  no approval on the head, or the last line on it is
 #           `changes requested` or `blockers` (draft or ready)
 #   You     draft and approved: ready for the user's local look
-#   CI      ready and approved, checks running, failing or not yet
-#           registered
-#   Merge   ready and approved, checks passing; curation is checked
-#           separately
+#   Merge   ready and approved, and checks passing, or no checks
+#           registered and no .github/workflows on the base branch;
+#           curation is checked separately
+#   CI      ready and approved, checks running or failing, or none
+#           registered yet on a base branch that has .github/workflows
 set -euo pipefail
 
 if [ $# -gt 0 ]; then
@@ -30,11 +31,34 @@ if [ $# -gt 0 ]; then
   exit 1
 fi
 
+# Does the base branch have .github/workflows? With no checks registered,
+# that decides between waiting on CI and having nothing to wait on.
+# Cached per base as "<base>=<0|1>" lines (bash 3.2 has no associative
+# arrays). Any error but a 404 counts as having workflows, so NEXT stays CI.
+workflow_cache=""
+base_has_workflows() {
+  local base=$1 out has=1 line
+  while IFS= read -r line; do
+    case "$line" in
+      "$base=1") return 0 ;;
+      "$base=0") return 1 ;;
+    esac
+  done <<<"$workflow_cache"
+  if ! out=$(gh api "repos/{owner}/{repo}/contents/.github/workflows?ref=$base" --jq 'length' 2>&1); then
+    case "$out" in *"HTTP 404"*) has=0 ;; esac
+  elif [ "$out" = 0 ]; then
+    has=0
+  fi
+  workflow_cache="$workflow_cache$base=$has"$'\n'
+  [ "$has" = 1 ]
+}
+
 # Fields are joined with \x1f rather than @tsv, so titles print as-is.
 sep=$'\x1f'
 printf '%-6s %-6s %-8s %-8s %-7s %s\n' PR STATE CHECKS REVIEWS NEXT TITLE
+# shellcheck disable=SC2016 # $head and $s are jq variables
 gh pr list --state open --limit 1000 \
-  --json number,title,isDraft,headRefOid,statusCheckRollup,body \
+  --json number,title,isDraft,headRefOid,baseRefName,statusCheckRollup,body \
   --jq '.[] | (.headRefOid | ascii_downcase) as $head | [
       (.number | tostring),
       (if .isDraft then "draft" else "ready" end),
@@ -67,15 +91,18 @@ gh pr list --state open --limit 1000 \
            | {v: (.v | ascii_downcase), sha: (.sha | ascii_downcase)}]
         | ([.[] | select(.v != "unparsed" and (.sha as $sha | $head | startswith($sha)))] | last | .v // "none"),
           ([.[] | select(.v == "unparsed")] | length | tostring)),
+      .baseRefName,
       .title
     ] | join("\u001f")' |
   sort -n |
-  while IFS="$sep" read -r number state checks verdict unparsed title; do
+  while IFS="$sep" read -r number state checks verdict unparsed base title; do
     if [ "$verdict" != "approved" ]; then
       next="Agents"
     elif [ "$state" = "draft" ]; then
       next="You"
     elif [ "$checks" = "pass" ]; then
+      next="Merge"
+    elif [ "$checks" = "-" ] && ! base_has_workflows "$base"; then
       next="Merge"
     else
       next="CI"
