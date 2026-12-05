@@ -55,7 +55,10 @@ ready, so drafts may run little or no CI; that saves Actions minutes.
         with the PR's review port (see "Review servers").
         Checks may parse these lines (e.g. a PR-body check that requires
         an approval), so keep the format exact.
-      - On `approved`, go straight to step 4.
+      - On `approved`, go straight to step 4. Nits from an approved
+        review don't hold it as a draft: report them, and once it's
+        ready send them to an agent as a normal content push (see
+        "Pushes after ready"), unless the user says to skip them.
 - [ ] **3. Fix.** Report the findings to the user (format below), asking
       only the decisions they raise. Send **one** fixer agent all the
       findings together, normally the implementer reused, working in
@@ -112,8 +115,9 @@ ready, so drafts may run little or no CI; that saves Actions minutes.
       it lists those for the user. See "Cleanup".
 
 **Pushes after ready.** There's no re-review after ready either.
-- Content changes (a CI fix, or changes the user asks for) go to an
-  agent; when they're pushed, tell the user what changed. The PR stays
+- Content changes (a CI fix, nits from an approved review, or changes
+  the user asks for) go to an agent; when they're pushed, tell the user
+  what changed. The PR stays
   ready, since CI is already running.
 - History-only pushes (a rebase or curate) need nothing more. Rebase
   first, onto a freshly fetched `origin/<main>`, then curate.
