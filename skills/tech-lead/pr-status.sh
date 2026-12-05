@@ -17,13 +17,14 @@
 # REVIEWS is 1/1 when the last line on the head is `approved`, else 0/1.
 # NEXT says who the PR is waiting on:
 #   Agents  no approval on the head, or the last line on it is
-#           `changes requested` or `blockers` (draft or ready)
-#   You     draft and approved: ready for the user's local look
-#   Merge   ready and approved, and checks passing, or no checks
-#           registered and no .github/workflows on the base branch;
-#           curation is checked separately
+#           `changes requested` or `blockers` (draft or ready), or a
+#           draft that is approved: the lead's move is to mark it ready
 #   CI      ready and approved, checks running or failing, or none
 #           registered yet on a base branch that has .github/workflows
+#   You     ready and approved, and checks passing, or no checks
+#           registered and no .github/workflows on the base branch: the
+#           user's look, code review and merge; curation is checked
+#           separately
 #
 # The `agent-reviewed` label is only a visible, filterable copy of the
 # Status line, which stays the source of truth. A PR is flagged when they
@@ -103,14 +104,12 @@ gh pr list --state open --limit 1000 \
     ] | join("\u001f")' |
   sort -n |
   while IFS="$sep" read -r number state checks verdict unparsed labeled base title; do
-    if [ "$verdict" != "approved" ]; then
+    if [ "$verdict" != "approved" ] || [ "$state" = "draft" ]; then
       next="Agents"
-    elif [ "$state" = "draft" ]; then
-      next="You"
     elif [ "$checks" = "pass" ]; then
-      next="Merge"
+      next="You"
     elif [ "$checks" = "-" ] && ! base_has_workflows "$base"; then
-      next="Merge"
+      next="You"
     else
       next="CI"
     fi

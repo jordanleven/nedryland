@@ -1,14 +1,18 @@
 #!/bin/zsh
 
-# Lists local Node and Python dev servers: port, worktree, its PR when
-# the worktree's HEAD is a PR's head, the PR's draft/ready state and
-# checks, the latest commit and a URL. Inside a git repo it shows the
+# Lists local Node and Python dev servers: port, worktree, branch, its
+# PR when the worktree's HEAD is a PR's head, the PR's draft/ready state
+# and checks, the latest commit and a URL. A detached worktree (an
+# agent's) shows the branch of the open PR on its HEAD, else a local or
+# remote branch at HEAD, else its short SHA marked "(detached)". Inside
+# a git repo it shows the
 # servers running from that repo's worktrees, sorted by PR number, with
 # rows without an open PR last. Outside one it lists every server by
 # port, with the PR columns only when -R names a repo. On a terminal it
 # clears the screen, leads with the worktree, sorts PRs by how close they
 # are to merging, and fits the screen width: the port links to its URL,
-# and the commit shrinks or goes before the worktree is clipped. There it
+# and the commit shrinks or goes, then the branch shrinks, before the
+# worktree is clipped. There it
 # also shows whether each PR is rebased and curated, and who it's
 # waiting on, with PRs waiting on you first. --wide keeps every column,
 # and --watch redraws the table every 60 seconds, or every N with
@@ -93,7 +97,7 @@ devports_table() {
   # remote for repo, so just those branches are fetched, without ever
   # prompting for credentials.
   local -i show_review=$(( tty && show_pr ))
-  local -A prs pr_states pr_bases pr_checks pr_curated pr_verdicts pr_workflows
+  local -A prs pr_states pr_bases pr_branches pr_checks pr_curated pr_verdicts pr_workflows
   local line pulls
   local -a fields
   if (( show_pr ))
@@ -107,7 +111,7 @@ devports_table() {
           }
           open: pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
             nodes {
-              number headRefOid isDraft baseRefName body
+              number headRefOid headRefName isDraft baseRefName body
               baseRef { target { ... on Commit { tree { entries { name type object { ... on Tree { entries { name type } } } } } } } }
               labels(first: 20) { nodes { name } }
               comments(last: 100) { nodes { author { login } body } }
@@ -145,7 +149,7 @@ devports_table() {
           | [.lines[] | capture("^\\s*- /code-review( \\(agent [^)]+\\))?: (?<v>approved|changes requested|blockers) on (?<sha>[0-9a-f]{7,40})\\.?\\s*$"; "i")
              | select(.sha | ascii_downcase | . as $sha | $head | ascii_downcase | startswith($sha)) | .v | ascii_downcase | gsub(" "; "-")]
           | last // "none") as $verdict
-      | "open \($head) \(.number) \(if .isDraft then "draft" else "ready" end) \(.baseRefName) \(if ($curated_sha | length) == 0 then "none" elif $labeled != null and ($head | startswith($curated_sha)) then "yes" else "no" end) \($verdict) \(if ([.baseRef.target.tree.entries[]? | select(.name == ".github" and .type == "tree") | .object.entries[]? | select(.name == "workflows" and .type == "tree")] | length) > 0 then "workflows" else "none" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)")' 2>/dev/null)
+      | "open \($head) \(.number) \(if .isDraft then "draft" else "ready" end) \(.baseRefName) \(.headRefName) \(if ($curated_sha | length) == 0 then "none" elif $labeled != null and ($head | startswith($curated_sha)) then "yes" else "no" end) \($verdict) \(if ([.baseRef.target.tree.entries[]? | select(.name == ".github" and .type == "tree") | .object.entries[]? | select(.name == "workflows" and .type == "tree")] | length) > 0 then "workflows" else "none" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)")' 2>/dev/null)
     then
       for line in ${(f)pulls}
       do
@@ -158,10 +162,11 @@ devports_table() {
         prs[$fields[2]]="#$fields[3]"
         pr_states[$fields[2]]=$fields[4]
         pr_bases[$fields[2]]=$fields[5]
-        pr_curated[$fields[2]]=$fields[6]
-        pr_verdicts[$fields[2]]=$fields[7]
-        pr_workflows[$fields[2]]=$fields[8]
-        pr_checks[$fields[2]]=$fields[9]
+        pr_branches[$fields[2]]=$fields[6]
+        pr_curated[$fields[2]]=$fields[7]
+        pr_verdicts[$fields[2]]=$fields[8]
+        pr_workflows[$fields[2]]=$fields[9]
+        pr_checks[$fields[2]]=$fields[10]
       done
       if (( show_review && do_fetch )) && [[ -n $remote ]] && (( ${#pr_bases} ))
       then
@@ -180,10 +185,10 @@ devports_table() {
   fi
 
   # Each listening port becomes a record: port, worktree, head SHA,
-  # commit subject and cwd, split on the unit separator.
-  local -a records
+  # commit subject, cwd and branch, split on the unit separator.
+  local -a records refs
   local -A seen
-  local pid cwd port root name sha subject record
+  local pid cwd port root name sha subject record branch ref
   local -i listed
   for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
@@ -200,6 +205,29 @@ devports_table() {
     [[ -n $main_worktree && $root == "$main_worktree" ]] && name="main checkout"
     sha=$(git -C "$cwd" rev-parse HEAD 2>/dev/null)
     subject=$(git -C "$cwd" log -1 --format=%s 2>/dev/null)
+    # A detached HEAD (agents' worktrees) has no branch of its own, and
+    # its SHA tells the user nothing. Name the open PR whose head it is,
+    # else a branch at HEAD (local first, then the PR remote's, then any
+    # remote's, without refs/remotes/<remote>/), else the short SHA.
+    branch=$(git -C "$cwd" symbolic-ref -q --short HEAD 2>/dev/null)
+    if [[ -z $branch && -n $sha ]]
+    then
+      branch=${pr_branches[$sha]}
+      if [[ -z $branch ]]
+      then
+        refs=(${(f)"$(git -C "$cwd" branch -a --points-at HEAD --format='%(refname)' 2>/dev/null)"})
+        refs=(${refs:#refs/remotes/*/HEAD})
+        ref=${${(M)refs:#refs/heads/*}[1]}
+        [[ -z $ref && -n $remote ]] && ref=${${(M)refs:#refs/remotes/$remote/*}[1]}
+        [[ -z $ref ]] && ref=${${(M)refs:#refs/remotes/*}[1]}
+        case $ref in
+          refs/heads/*) branch=${ref#refs/heads/} ;;
+          refs/remotes/*) branch=${ref#refs/remotes/*/} ;;
+          *) branch="$(git -C "$cwd" rev-parse --short HEAD 2>/dev/null) (detached)" ;;
+        esac
+      fi
+    fi
+    [[ -n $branch ]] || branch=-
     listed=0
     for port in ${(f)"$(lsof -nP -a -p $pid -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {sub(/.*:/, "", $9); print $9}' | sort -un)"}
     do
@@ -210,19 +238,21 @@ devports_table() {
       listed=1
       [[ -n ${seen[$port]} ]] && continue
       seen[$port]=1
-      records+=("$port"$'\x1f'"$name"$'\x1f'"$sha"$'\x1f'"$subject"$'\x1f'"$cwd")
+      records+=("$port"$'\x1f'"$name"$'\x1f'"$sha"$'\x1f'"$subject"$'\x1f'"$cwd"$'\x1f'"$branch")
     done
   done
 
   # Off a terminal every column keeps a fixed width and its old order, so
-  # scripts get a stable layout. On one, the worktree leads, each column
-  # is as wide as its widest value, and the port links to its URL. To fit
-  # the screen the commit shrinks to 18, then goes, and last the worktree
-  # is clipped; --wide keeps every column and adds the URL.
+  # scripts get a stable layout; the branch, added later, comes last,
+  # after a URL padded to its widest. On one, the worktree and branch
+  # lead, each column is as wide as its widest value (the branch at most
+  # 40), and the port links to its URL. To fit the screen the commit
+  # shrinks to 18, then goes, then the branch shrinks to 12, and last the
+  # worktree is clipped; --wide keeps every column and adds the URL.
   # fixed_width is everything before the commit, with spaces. Off a
   # terminal a "merged #NNNNN" label overflows its 12-wide cell; that's
   # left alone, since scripts parse that layout.
-  local -i name_width=26 port_width=6 pr_width=12 commit_width=46 show_commit=1 fixed_width
+  local -i name_width=26 branch_width=0 port_width=6 pr_width=12 commit_width=46 show_commit=1 fixed_width cut
   local -i show_url=$(( ! fit ))
   local ellipsis=""
   if (( tty ))
@@ -230,53 +260,66 @@ devports_table() {
     # Without a UTF-8 locale, … counts as 3 columns; use ... to match.
     ellipsis="…"
     (( ${#ellipsis} == 1 )) || ellipsis="..."
-    name_width=8 port_width=4 pr_width=2 commit_width=6
+    name_width=8 branch_width=6 port_width=4 pr_width=2 commit_width=6
     for record in $records
     do
       fields=("${(@ps:\x1f:)record}")
       (( ${#fields[1]} > port_width )) && port_width=${#fields[1]}
       (( ${#fields[2]} > name_width )) && name_width=${#fields[2]}
+      (( ${#fields[6]} > branch_width )) && branch_width=${#fields[6]}
       line=${prs[$fields[3]]:--}
       (( ${#line} > pr_width )) && pr_width=${#line}
       (( ${#fields[4]} > commit_width )) && commit_width=${#fields[4]}
     done
     (( commit_width > 46 )) && commit_width=46
+    (( branch_width > 40 )) && branch_width=40
     if (( fit ))
     then
-      fixed_width=$(( name_width + 1 + port_width + (show_pr ? pr_width + 16 : 0) + 23 * show_review ))
+      fixed_width=$(( name_width + 1 + branch_width + 1 + port_width + (show_pr ? pr_width + 16 : 0) + 23 * show_review ))
       if (( cols - fixed_width - 1 >= 18 ))
       then
         (( fixed_width + 1 + commit_width > cols )) && commit_width=$(( cols - fixed_width - 1 ))
       else
         show_commit=0
+        if (( fixed_width > cols && branch_width > 12 ))
+        then
+          cut=$(( fixed_width - cols ))
+          (( cut > branch_width - 12 )) && cut=$(( branch_width - 12 ))
+          (( branch_width -= cut, fixed_width -= cut ))
+        fi
         (( fixed_width > cols )) && name_width=$(( name_width - fixed_width + cols ))
         (( name_width < 4 )) && name_width=4
       fi
     fi
   fi
 
-  local header port_head name_head
+  local header port_head name_head branch_head
+  local -i url_width=0
   port_head=$(printf "%-${port_width}s" PORT)
   name_head=$(printf "%-${name_width}s" "$(devports_clip WORKTREE $name_width "$ellipsis")")
   if (( tty ))
   then
-    header="$name_head $port_head"
+    branch_head=$(printf "%-${branch_width}s" BRANCH)
+    header="$name_head $branch_head $port_head"
   else
     header="$port_head $name_head"
+    url_width=22
   fi
   (( show_pr )) && header+=$(printf " %-${pr_width}s %-6s %-7s" PR STATUS CHECKS)
   (( show_review )) && header+=' REBASED CURATED NEXT  '
   (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
-  (( show_url )) && header+=" URL"
+  (( show_url )) && header+=$(printf " %-${url_width}s" URL)
+  (( tty )) || header+=" BRANCH"
   print -r -- "${c[bold]}$header${c[reset]}"
 
   local pr key group state checks behind next url row_color row
-  local port_col name_col commit_col pr_col state_col checks_col rebased_col curated_col next_col
+  local port_col name_col branch_col url_col commit_col pr_col state_col checks_col rebased_col curated_col next_col
   for record in $records
   do
     fields=("${(@ps:\x1f:)record}")
-    port=$fields[1] name=$fields[2] sha=$fields[3] subject=$fields[4] cwd=$fields[5]
+    port=$fields[1] name=$fields[2] sha=$fields[3] subject=$fields[4] cwd=$fields[5] branch=$fields[6]
     url="http://localhost:$port"
+    url_col=$(printf "%-${url_width}s" "$url")
 
     port_col=$(printf "%-${port_width}s" $port)
     # Without the URL column, the port links to it (OSC 8) instead.
@@ -285,15 +328,18 @@ devports_table() {
     commit_col=$(printf "%-${commit_width}s" "$(devports_clip "$subject" $commit_width "$ellipsis")")
     if (( tty ))
     then
-      row="$name_col $port_col"
+      branch_col=$(printf "%-${branch_width}s" "$(devports_clip "$branch" $branch_width "$ellipsis")")
+      row="$name_col $branch_col $port_col"
     else
       row="$port_col $name_col"
+      branch_col=$branch
     fi
 
     if (( ! show_pr ))
     then
       (( show_commit )) && row+=" $commit_col"
-      (( show_url )) && row+=" $url"
+      (( show_url )) && row+=" $url_col"
+      (( tty )) || row+=" $branch_col"
       printf '0 %06d %05d\t%s\n' 0 $port "$row"
       continue
     fi
@@ -302,25 +348,24 @@ devports_table() {
     state=${pr_states[$sha]}
     checks=${pr_checks[$sha]}
     # Who an open PR waits on: Agents until the latest /code-review line
-    # on its head approves; then You for a draft. A ready, approved PR
-    # waits on CI while its checks run or fail, and is Merge once they
-    # pass. With no checks yet it's CI when the base branch has GitHub
-    # workflows (they haven't registered), else Merge.
+    # on its head approves, and while an approved PR is still a draft
+    # (the lead marks it ready). A ready, approved PR waits on CI while
+    # its checks run or fail, and on You (the user's look, code review
+    # and merge) once they pass. With no checks yet it's CI when the base
+    # branch has GitHub workflows (they haven't registered), else You.
+    # The same rule as tech-lead's pr-status.sh.
     next=
     if (( show_review )) && [[ $pr == \#* ]]
     then
-      if [[ ${pr_verdicts[$sha]} != approved ]]
+      if [[ ${pr_verdicts[$sha]} != approved || $state == draft ]]
       then
         next=Agents
-      elif [[ $state == draft ]]
-      then
-        next=You
       elif [[ $checks == (running|fail) ]]
       then
         next=CI
       elif [[ $checks == pass || ${pr_workflows[$sha]} != workflows ]]
       then
-        next=Merge
+        next=You
       else
         next=CI
       fi
@@ -372,7 +417,7 @@ devports_table() {
         fail) checks_col="${c[red]}$checks_col${c[reset]}" ;;
         running) checks_col="${c[yellow]}$checks_col${c[reset]}" ;;
       esac
-      url="${c[uline]}$url${c[reset]}"
+      url_col="${c[uline]}$url${c[reset]}${url_col#$url}"
     else
       row_color=${c[dim]}
     fi
@@ -401,13 +446,13 @@ devports_table() {
     next_col=$(printf '%-6s' "$next")
     case $next in
       You) next_col="${c[bold]}${c[cyan]}$next_col${c[reset]}" ;;
-      Merge) next_col="${c[green]}$next_col${c[reset]}" ;;
       CI) [[ $checks == fail ]] && next_col="${c[red]}$next_col${c[reset]}" || next_col="${c[yellow]}$next_col${c[reset]}" ;;
     esac
     row+=" $pr_col $state_col $checks_col"
     (( show_review )) && row+=" $rebased_col $curated_col $next_col"
     (( show_commit )) && row+=" $commit_col"
-    (( show_url )) && row+=" $url"
+    (( show_url )) && row+=" $url_col"
+    (( tty )) || row+=" $branch_col"
     printf '%d %06d %05d\t%s%s%s\n' $group $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
   done | sort -k1,1n -k2,2n -k3,3n | cut -f2-
 

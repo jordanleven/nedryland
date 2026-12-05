@@ -1,6 +1,6 @@
 ---
 name: tech-lead
-description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → the user's local look → ready → CI → rebased and curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
+description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → ready, with a review server when the project has a dev server → the user's look and CI → rebased and curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
 disable-model-invocation: true
 ---
 
@@ -16,9 +16,9 @@ full path, from inside the project's repo.
 ## The PR lifecycle (never skip a step)
 
 This is the core of the role. Every PR walks these steps in order. It
-stays a draft until the user OKs it in step 4. CI is treated as starting
-when a PR is marked ready, so drafts may run little or no CI; that saves
-Actions minutes.
+stays a draft until an agent review approves its head, and goes ready as
+soon as one does (step 4). CI is treated as starting when a PR is marked
+ready, so drafts may run little or no CI; that saves Actions minutes.
 
 - [ ] **1. Draft.** The implementer works in a detached worktree named
       `<branch>-impl`, runs the project's e2e and page checks itself,
@@ -51,10 +51,15 @@ Actions minutes.
         are fine), `changes requested`, or `blockers`.
       - Record it in the PR body's `## Status` section, replacing the
         `pending` line, exactly as `- /code-review: <verdict> on <sha>`.
+        In the same edit, if the project has a dev server, replace
+        `REVIEW_PORT` in the Validation steps with the PR's review port
+        (see "Review servers").
         Checks may parse these lines (e.g. a PR-body check that requires
         an approval), so keep the format exact.
-      - On `approved`, also add the `agent-reviewed` label (see "The
-        agent-reviewed label").
+      - On `approved`, go straight to step 4. Nits from an approved
+        review don't hold it as a draft: report them, and once it's
+        ready send them to an agent as a normal content push (see
+        "Pushes after ready"), unless the user says to skip them.
 - [ ] **3. Fix.** Report the findings to the user (format below), asking
       only the decisions they raise. Send **one** fixer agent all the
       findings together, normally the implementer reused, working in
@@ -63,18 +68,27 @@ Actions minutes.
       skip them. There's **no re-review** after fixes. Check the fixer's
       report and diff cover every finding, then add `- /code-review:
       approved on <new sha>` with an indented note under it: `fixes for
-      <old sha> checked by the lead; no re-review`, and re-add the
-      `agent-reviewed` label.
-- [ ] **4. The user looks locally.** Once the head's last Status line is
-      `approved`, tell the user it's ready for their look, with the PR's
-      Validation steps. They check the branch out and run it on the
-      project's default dev port. Wait for their OK.
-- [ ] **5. Ready.** Only after the user's OK, and only you (the lead),
-      run `gh pr ready <pr>`. That starts full CI (e.g. staging deploy and
-      e2e), and the user reviews the code then. A CI failure goes back to
-      an agent (see "Failing CI"); bring it back to the user only if the
-      fix changes something they'd see. See "Pushes after ready".
-- [ ] **6. Curated and rebased.** Before the user merges, the PR is
+      <old sha> checked by the lead; no re-review`, then go to step 4.
+- [ ] **4. Ready.** As soon as the current head has `- /code-review:
+      approved on <sha>` (from step 2, or from your check of the fixes
+      in step 3), run `~/.claude/skills/tech-lead/pr-status.sh`, add the
+      `agent-reviewed` label (see "The agent-reviewed label"), and run
+      `gh pr ready <pr>`. Only you (the lead) mark PRs ready. Don't
+      wait for the user: their local look and code review happen while
+      the PR is ready, with full CI (e.g. staging deploy and e2e)
+      running.
+      - If the project has a dev server, dispatch a `review-<n>` agent
+        on a cheaper model to start the PR's review server (see "Review
+        servers"). Once it answers, tell the user the PR is ready for
+        their look, with its Validation steps and its review port's
+        link.
+      - If it has none (a library, CLI or config repo), there's no
+        review server. Tell the user right after `gh pr ready` that it's
+        ready for their look, pointing to the Validation steps' commands.
+      Changes they ask for go to an agent. A CI failure goes back to an
+      agent (see "Failing CI"); bring it back to the user only if the fix
+      changes something they'd see. See "Pushes after ready".
+- [ ] **5. Curated and rebased.** Before the user merges, the PR is
       rebased onto a freshly fetched `origin/<main>`, then curated, in
       that order. Curating is an agent following the `curate-commits`
       skill (Mode 2, "Curate for main"; see "Skills in briefs"), which
@@ -95,30 +109,39 @@ Actions minutes.
       its base; a `devports` command, if installed, shows both as
       Curated and Rebased. Otherwise ask the user whether it's curated.
       Any later push makes it stale: rebase and curate again.
-- [ ] **7. The user merges.** Never merge yourself.
-- [ ] **8. Clean up after merge or close.** Send a `housekeeper` agent
+- [ ] **6. The user merges.** Never merge yourself.
+- [ ] **7. Clean up after merge or close.** Send a `housekeeper` agent
       on a cheaper model. It may stop processes running in that PR's
       worktrees even though another agent started them (the one
-      exception to "never stop processes you didn't start"), unlocks
-      them (including `pr-<n>-impl` and any lock left by a finished agent
-      of that PR), and removes them: `pr-<n>-*` and `<branch>-impl`. A
-      worktree holding ignored local files (e.g. `.env`) isn't removed;
+      exception to "never stop processes you didn't start"), including
+      the review server, unlocks them (including `pr-<n>-impl` and any
+      lock left by a finished agent of that PR), and removes them:
+      `pr-<n>-*` (including `pr-<n>-review`) and `<branch>-impl`. For
+      `pr-<n>-review`, it first deletes the env-file copies that still
+      match their source and the server's log, and afterwards the local
+      branch the worktree held, if the PR merged. A worktree holding
+      other ignored local files (e.g. a changed `.env`) isn't removed;
       it lists those for the user. See "Cleanup".
 
 **Pushes after ready.** There's no re-review after ready either.
-- Content changes (a CI fix, or changes the user asks for) go to an
-  agent; when they're pushed, tell the user what changed. The PR stays
+- Content changes (a CI fix, nits from an approved review, or changes
+  the user asks for) go to an agent; when they're pushed, tell the user
+  what changed. The PR stays
   ready, since CI is already running.
 - History-only pushes (a rebase or curate) need nothing more. Rebase
   first, onto a freshly fetched `origin/<main>`, then curate.
 - After any push, add `- /code-review: approved on <new sha>` to Status
   once you've checked the agent's report, so the line follows the head,
   and re-add the `agent-reviewed` label. Until then, remove the label.
+- After any push, if the PR has a review server, have the `review-<n>`
+  agent bring the review worktree up to the new head (see "Review
+  servers").
 
 **The agent-reviewed label.** The Status line is the source of truth;
 the `agent-reviewed` label is only a visible, filterable signal of it.
 Whenever you record `- /code-review: approved on <sha>` for the current
-head (step 2, step 3, or after a fix, rebase or curate push), add it:
+head (step 4, after the review in step 2 or your check of fixes in step
+3, or after a fix, rebase or curate push), add it:
 
 ```
 gh pr edit <n> --add-label agent-reviewed ||
@@ -175,25 +198,92 @@ head for the user, and ask what to do.
   - **Should-fix:** real problems that aren't breaking.
   - **Nits:** one compact line.
   - **Checked and fine:** one line, so the user knows what was covered.
-- Say what you'll do next ("one agent fixes all of it, then it's ready
-  for your look"), and what not to merge until then.
+- Say what you'll do next ("one agent fixes all of it, then it goes
+  ready for your look"), and what not to merge until then.
 - No file:line dumps unless asked. The fixer gets those, not the user.
 
 **Status at a glance.** `~/.claude/skills/tech-lead/pr-status.sh` prints every open PR's
 draft/ready state, CI result, REVIEWS (`1/1` when the last Status line
 on the current head is `approved`, else `0/1`) and NEXT: who it's
 waiting on. `Agents` (no approval on the head, or its last line is
-`changes requested` or `blockers`), `You` (draft and approved: ready for
-the user's look), `Merge` (ready, approved, and checks passing, or no
-checks registered and no `.github/workflows` on the base branch) or `CI`
-(ready and approved, checks running or failing, or none registered yet
-on a base branch that has workflows). It
+`changes requested` or `blockers`, or a draft that is approved: your
+move is step 4, marking it ready), `CI` (ready and approved, checks
+running or failing, or none registered yet on a base branch that has
+workflows) or `You` (ready, approved, and checks passing, or no checks
+registered and no `.github/workflows` on the base branch: the user's
+look, code review and merge). It
 flags any `- /code-review` line it can't parse, and any PR whose
 `agent-reviewed` label disagrees with its head: the label without an
 approval on the head, or an approval without the label. Fix the label to
-match the Status line, never the other way round. `Merge` doesn't check
-curation; step 6 still applies. Run it before answering "what can I
+match the Status line, never the other way round. `You` doesn't check
+curation; step 5 still applies. Run it before answering "what can I
 review?" and before every `gh pr ready`.
+
+**Review servers.** In a project with a dev server, every PR that's
+marked ready (step 4) gets a running review server, so the user can look
+without checking anything out. Projects without one (libraries, CLIs,
+config) get none; their Validation steps are commands.
+- **Port.** Each PR gets a stable port derived from its number, so
+  several review servers can run at once and links stay valid. By
+  default it's a base port plus the PR number mod 1000 (e.g. 4000 + n
+  mod 1000, so PR #1234 serves on 4234). When n mod 1000 is 0 (PR
+  #1000, #2000), the port is the base itself, so keep the whole range
+  from the base to base + 999 clear, including the base. A project can
+  set its own base and scheme in its `CLAUDE.md` or your memory; pick a
+  range clear of the default dev port. Agents' own dev servers use
+  ports outside that range.
+- **If the port is taken,** the agent finds who holds it: the listener's
+  PID (`lsof -nP -iTCP:<port> -sTCP:LISTEN -t`), then its cwd (`lsof -a
+  -p <pid> -d cwd -Fn`).
+  - If the cwd is in this PR's own `pr-<n>-review` worktree, it's this
+    PR's review server: reuse it if the worktree is on the current head
+    and the server answers, or stop and restart it.
+  - Anything else (e.g. the review server of a PR 1000 numbers away),
+    it leaves alone, and stops and reports. You pick a free port for
+    this PR, tell the agent, and rewrite the PR body's local links to
+    that port.
+- **The `review-<n>` agent** (on a cheaper model) fetches the PR's
+  branch and adds a worktree under Claude's scratch directory named
+  `pr-<n>-review`, on the PR's real branch, not detached (`git
+  worktree add <path> <branch>`, creating the local branch from
+  `origin/<branch>` if needed). If the branch is checked out elsewhere,
+  it stops and asks. Then:
+  - **It serves the PR's head.** An existing local branch may be stale,
+    so the agent checks it equals `origin/<branch>`. If it's behind, it
+    runs `git merge --ff-only origin/<branch>`; if it has commits the
+    remote doesn't (ahead or diverged), it stops and asks.
+  - **It installs dependencies from the frozen lockfile** (`npm ci`,
+    `pnpm install --frozen-lockfile`, `yarn install --immutable`, or
+    the project's equivalent), so no tracked file changes.
+  - **It copies the local env files** the project's docs call for, and
+    records each copy in the worktree's git dir, one line per file with
+    the copy's path in the worktree, a tab, and its source's absolute
+    path: `printf '%s\t%s\n' <copy> <source> >> "$(git rev-parse
+    --git-dir)/review-env-copies"`. The housekeeper uses this to delete
+    unchanged copies.
+  - **It starts the dev server** on the PR's review port, detached so it
+    outlives the agent, with its log outside the worktree, next to it in
+    the scratch directory (e.g. `nohup <dev command> >
+    <scratch>/pr-<n>-review.log 2>&1 &`). A rewritten lockfile or a log
+    in the worktree would look like uncommitted work, and keep the
+    worktree from being removed after merge.
+  - It checks the port answers, then reports the URL, PID and log path,
+    and leaves the server running.
+- **After a push** to the PR, reuse the agent to update the worktree:
+  `git fetch origin <branch>`, then `git merge --ff-only
+  origin/<branch>`, or `git reset --keep origin/<branch>` after a
+  rebase or curate. If dependencies changed, it reinstalls from the
+  frozen lockfile and restarts the server. A worktree left behind the
+  head won't match the PR in `devports`.
+- The review server is the one server an agent leaves running at task
+  end; it counts as one your agents started. The housekeeper stops it
+  and removes `pr-<n>-review` after the PR merges or closes (step 7
+  and "Cleanup"). A worktree whose server is merely stopped still has
+  its env-file copies, so the sweep keeps it for `ignored files` until
+  the housekeeper deletes them.
+- While the review worktree holds the branch, the user can't check that
+  branch out elsewhere; they use the review worktree instead. It's the
+  only worktree that holds a branch.
 
 ## Bootstrap the project
 
@@ -209,6 +299,8 @@ Once, before the first brief:
 3. Write yourself a **brief kit** to paste into every brief:
    - repo path, main branch, and push transport
    - how to select the runtime
+   - whether the project has a dev server (pages to look at), and its
+     command; that decides review servers and `REVIEW_PORT` links
    - build, unit, e2e and lint commands and their gotchas
    - style rules the linters miss
    - commit and PR conventions
@@ -267,14 +359,17 @@ Once, before the first brief:
 - **Every PR body has Validation steps** (never "How to review"). Near
   the top of the PR body (or in the template's own test plan section),
   implementers write 3–5 numbered, imperative steps, each with the full
-  link to the exact page and what the reviewer should see there. Every
-  local link uses the project's default dev port (e.g.
-  `http://localhost:3000/<path>`), because the user checks the branch
-  out and runs it there. Never link an agent's dev
-  server port. Above the steps goes the branch's preview or staging
-  deploy URL, when there is one. For projects without pages (libraries,
-  CLIs), each step gives the exact command to run and what should
-  happen. Never invent a URL.
+  link to the exact page and what the reviewer should see there. In a
+  project with a dev server, every local link uses the PR's review port
+  (see "Review servers"), because that's where the user looks. The PR
+  number isn't known until the PR is opened, so implementers write the
+  port as `REVIEW_PORT` (e.g. `http://localhost:REVIEW_PORT/<path>`),
+  and you replace it in step 2. Never link an agent's own dev server
+  port or the default dev port. Above the steps goes the branch's
+  preview or staging deploy URL, when there is one. For projects
+  without pages (libraries, CLIs, config), each step gives the exact
+  command to run and what should happen, with no `REVIEW_PORT`. Never
+  invent a URL.
 - **Every PR body has a `## Status` section**, opened with `-
   /code-review: pending`. Only you change it, to exactly `-
   /code-review: <approved | changes requested | blockers> on <sha>`.
@@ -300,12 +395,15 @@ Once, before the first brief:
 
 ## Git safety
 
-- **Detached worktrees only** (`git worktree add --detach`), under
-  Claude's scratch directory so `sweep-worktrees.sh` can find them, and
-  named for the PR and role so they can be found after a merge: the
-  implementer starts in `<branch>-impl` and renames it to `pr-<n>-impl`
-  once the PR exists; other roles use `pr-<n>-<role>`. Push with a
-  refspec so the user can always check out any branch.
+- **Detached worktrees only** (`git worktree add --detach`), except
+  the review worktree, which is on the PR's real branch (see "Review
+  servers"). All go under Claude's scratch directory so
+  `sweep-worktrees.sh` can find them, and are named for the PR and role
+  so they can be found after a merge: the implementer starts in
+  `<branch>-impl` and renames it to `pr-<n>-impl` once the PR exists;
+  other roles use `pr-<n>-<role>`. Push with a refspec, so agents'
+  worktrees never hold a branch and the user can check out any branch
+  except one its review worktree holds.
 - While an agent works in a worktree, it keeps it locked (`git worktree
   lock --reason "<agent name>" <path>`), and unlocks it before removing
   it. The sweep can't see an agent that's between commands, but it
@@ -319,7 +417,7 @@ Once, before the first brief:
   expect (drop `--force-with-lease` for a new branch or a fast-forward).
   The one exception is a skill's own push script that takes the branch
   explicitly (e.g. `curate-commits`' `push.sh --branch <branch>`; see
-  step 6). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
+  step 5). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
   macOS's `/usr/bin/git` may be newer than the one on PATH).
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
@@ -329,19 +427,33 @@ Once, before the first brief:
 
 ## Cleanup
 
-- **At task end,** agents stop their own servers, with no exceptions:
-  Validation steps link the default dev port, which the user runs
-  themselves. Agents unlock their worktree and remove it, except the
-  implementer's `pr-<n>-impl`, which stays locked (reason `PR #<n>`)
-  for fixes until the housekeeper unlocks it after the PR merges or
-  closes. Put this in every brief.
+- **At task end,** agents stop their own servers. The one exception is
+  the review server (see "Review servers"), which keeps running for the
+  user until the housekeeper stops it after the PR merges or closes.
+  Agents unlock their worktree and remove it, except the implementer's
+  `pr-<n>-impl`, which stays locked (reason `PR #<n>`) for fixes until
+  the housekeeper unlocks it, and `pr-<n>-review`, which stays (unlocked,
+  with its server running) until the housekeeper removes it, both after
+  the PR merges or closes. Put this in every brief.
 - **When a PR merges or closes,** the housekeeper stops processes
   running in its worktrees (allowed for it alone, though it didn't
   start them), unlocks them (including `pr-<n>-impl` and any lock left
   by a finished agent of that PR), and removes its worktrees, `pr-<n>-*`
-  and `<branch>-impl`. A worktree
-  that still holds ignored local files (e.g. `.env`) isn't removed; the
-  housekeeper lists it for the user.
+  (including `pr-<n>-review`, after stopping its review server) and
+  `<branch>-impl`. A worktree that still holds ignored local files (e.g.
+  `.env`) isn't removed; the housekeeper lists it for the user.
+  - **Before removing `pr-<n>-review`,** it reads the worktree's
+    `review-env-copies` record (in `git rev-parse --git-dir`, which the
+    removal deletes) and deletes each copy whose content still matches
+    its source (`cmp -s <copy> <source>`). A copy that differs, or whose
+    source is gone, stays and is listed for the user. It also deletes
+    the server's log beside the worktree.
+  - **After removing it,** it deletes the local branch the worktree
+    held, if the PR merged and the branch's tip is the PR's head or is
+    contained in it (`git merge-base --is-ancestor <branch>
+    <headRefOid>`). Back up refs first, as for "Merged local branches".
+    A closed, unmerged PR's branch, or one with other commits, stays
+    and is listed for the user.
 - **Periodic sweep.** You run
   `~/.claude/skills/tech-lead/sweep-worktrees.sh` yourself; it's a dry
   run by default, needs no OK, and shows keep or remove with a reason
@@ -354,7 +466,10 @@ Once, before the first brief:
     unless `--only <dir>` says otherwise, so the user's checkout and other
     tools' worktrees (e.g. an editor's or terminal's) are left alone.
   - It keeps a worktree that is locked, missing, has a process running
-    in it, is on or behind an open PR's head (but not already on its
+    in it (for a `pr-<n>-*` worktree whose PR isn't open any more, such
+    as a review server's, the reason says `not open`: the housekeeper
+    stops the process, and then it can be removed), is on or behind an
+    open PR's head (but not already on its
     base; heads the clone lacks, like fork PRs', are skipped) or is
     named `pr-<n>-*` for an open PR, has commits no remote
     or merged PR has, uncommitted or untracked files, ignored local
@@ -373,7 +488,7 @@ Once, before the first brief:
   - Record each one's command line, cwd and start time first.
   - Skip anything recent or still doing work.
   - Never stop processes you didn't start without the user's OK, except
-    the housekeeper of a merged or closed PR (step 8).
+    the housekeeper of a merged or closed PR (step 7).
 - **Merged local branches:**
   - Back up refs first (`git for-each-ref refs/heads > backup`).
   - Delete only branches that are provably merged: listed by
@@ -386,9 +501,10 @@ Once, before the first brief:
 
 - Never stop servers or processes you didn't start. The one exception
   is the housekeeper of a merged or closed PR, for processes running in
-  that PR's worktrees (step 8).
-- One port per agent, and agents stop their servers at task end. Keep
-  track of running dev servers: if a `devports` command is installed, it
+  that PR's worktrees (step 7).
+- One port per agent, and agents stop their servers at task end, except
+  review servers, which use their PR's review port. Keep track of
+  running dev servers: if a `devports` command is installed, it
   lists each local server's port, worktree and PR. Otherwise use `lsof
   -nP -iTCP -sTCP:LISTEN`.
 - No unit tests in a worktree a dev server is serving; run them in a
@@ -429,7 +545,7 @@ grow with what you learn.
   --show-toplevel`, which follows the installed symlink to its repo);
   if that isn't a git repo, ask the user where the skill lives.
 - That PR goes through the same lifecycle as any other: one
-  `/code-review`, the user's look, ready, then the user merges. Run
+  `/code-review`, ready, the user's look, then the user merges. Run
   `~/.claude/skills/tech-lead/pr-status.sh` from that repo when checking
   it.
 - Rules specific to one project belong in that project's memory or
