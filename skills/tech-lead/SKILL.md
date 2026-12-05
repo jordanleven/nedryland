@@ -1,6 +1,6 @@
 ---
 name: tech-lead
-description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → the user's local look → ready → CI → rebased and curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
+description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → ready → the user's look and CI → rebased and curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
 disable-model-invocation: true
 ---
 
@@ -16,9 +16,9 @@ full path, from inside the project's repo.
 ## The PR lifecycle (never skip a step)
 
 This is the core of the role. Every PR walks these steps in order. It
-stays a draft until the user OKs it in step 4. CI is treated as starting
-when a PR is marked ready, so drafts may run little or no CI; that saves
-Actions minutes.
+stays a draft until an agent review approves its head, and goes ready as
+soon as one does (step 4). CI is treated as starting when a PR is marked
+ready, so drafts may run little or no CI; that saves Actions minutes.
 
 - [ ] **1. Draft.** The implementer works in a detached worktree named
       `<branch>-impl`, runs the project's e2e and page checks itself,
@@ -53,8 +53,7 @@ Actions minutes.
         `pending` line, exactly as `- /code-review: <verdict> on <sha>`.
         Checks may parse these lines (e.g. a PR-body check that requires
         an approval), so keep the format exact.
-      - On `approved`, also add the `agent-reviewed` label (see "The
-        agent-reviewed label").
+      - On `approved`, go straight to step 4.
 - [ ] **3. Fix.** Report the findings to the user (format below), asking
       only the decisions they raise. Send **one** fixer agent all the
       findings together, normally the implementer reused, working in
@@ -63,18 +62,19 @@ Actions minutes.
       skip them. There's **no re-review** after fixes. Check the fixer's
       report and diff cover every finding, then add `- /code-review:
       approved on <new sha>` with an indented note under it: `fixes for
-      <old sha> checked by the lead; no re-review`, and re-add the
-      `agent-reviewed` label.
-- [ ] **4. The user looks locally.** Once the head's last Status line is
-      `approved`, tell the user it's ready for their look, with the PR's
-      Validation steps. They check the branch out and run it on the
-      project's default dev port. Wait for their OK.
-- [ ] **5. Ready.** Only after the user's OK, and only you (the lead),
-      run `gh pr ready <pr>`. That starts full CI (e.g. staging deploy and
-      e2e), and the user reviews the code then. A CI failure goes back to
-      an agent (see "Failing CI"); bring it back to the user only if the
-      fix changes something they'd see. See "Pushes after ready".
-- [ ] **6. Curated and rebased.** Before the user merges, the PR is
+      <old sha> checked by the lead; no re-review`, then go to step 4.
+- [ ] **4. Ready.** As soon as the current head has `- /code-review:
+      approved on <sha>` (from step 2, or from your check of the fixes
+      in step 3), run `~/.claude/skills/tech-lead/pr-status.sh`, add the
+      `agent-reviewed` label (see "The agent-reviewed label"), and run
+      `gh pr ready <pr>`. Only you (the lead) mark PRs ready. Don't wait
+      for the user: their local look and code review happen while the PR
+      is ready, with full CI (e.g. staging deploy and e2e) running. Tell
+      them it's ready for their look, with the PR's Validation steps.
+      Changes they ask for go to an agent. A CI failure goes back to an
+      agent (see "Failing CI"); bring it back to the user only if the fix
+      changes something they'd see. See "Pushes after ready".
+- [ ] **5. Curated and rebased.** Before the user merges, the PR is
       rebased onto a freshly fetched `origin/<main>`, then curated, in
       that order. Curating is an agent following the `curate-commits`
       skill (Mode 2, "Curate for main"; see "Skills in briefs"), which
@@ -95,8 +95,8 @@ Actions minutes.
       its base; a `devports` command, if installed, shows both as
       Curated and Rebased. Otherwise ask the user whether it's curated.
       Any later push makes it stale: rebase and curate again.
-- [ ] **7. The user merges.** Never merge yourself.
-- [ ] **8. Clean up after merge or close.** Send a `housekeeper` agent
+- [ ] **6. The user merges.** Never merge yourself.
+- [ ] **7. Clean up after merge or close.** Send a `housekeeper` agent
       on a cheaper model. It may stop processes running in that PR's
       worktrees even though another agent started them (the one
       exception to "never stop processes you didn't start"), unlocks
@@ -118,7 +118,8 @@ Actions minutes.
 **The agent-reviewed label.** The Status line is the source of truth;
 the `agent-reviewed` label is only a visible, filterable signal of it.
 Whenever you record `- /code-review: approved on <sha>` for the current
-head (step 2, step 3, or after a fix, rebase or curate push), add it:
+head (step 4, after the review in step 2 or your check of fixes in step
+3, or after a fix, rebase or curate push), add it:
 
 ```
 gh pr edit <n> --add-label agent-reviewed ||
@@ -175,24 +176,25 @@ head for the user, and ask what to do.
   - **Should-fix:** real problems that aren't breaking.
   - **Nits:** one compact line.
   - **Checked and fine:** one line, so the user knows what was covered.
-- Say what you'll do next ("one agent fixes all of it, then it's ready
-  for your look"), and what not to merge until then.
+- Say what you'll do next ("one agent fixes all of it, then it goes
+  ready for your look"), and what not to merge until then.
 - No file:line dumps unless asked. The fixer gets those, not the user.
 
 **Status at a glance.** `~/.claude/skills/tech-lead/pr-status.sh` prints every open PR's
 draft/ready state, CI result, REVIEWS (`1/1` when the last Status line
 on the current head is `approved`, else `0/1`) and NEXT: who it's
 waiting on. `Agents` (no approval on the head, or its last line is
-`changes requested` or `blockers`), `You` (draft and approved: ready for
-the user's look), `Merge` (ready, approved, and checks passing, or no
-checks registered and no `.github/workflows` on the base branch) or `CI`
-(ready and approved, checks running or failing, or none registered yet
-on a base branch that has workflows). It
+`changes requested` or `blockers`, or a draft that is approved: your
+move is step 4, marking it ready), `CI` (ready and approved, checks
+running or failing, or none registered yet on a base branch that has
+workflows) or `You` (ready, approved, and checks passing, or no checks
+registered and no `.github/workflows` on the base branch: the user's
+look, code review and merge). It
 flags any `- /code-review` line it can't parse, and any PR whose
 `agent-reviewed` label disagrees with its head: the label without an
 approval on the head, or an approval without the label. Fix the label to
-match the Status line, never the other way round. `Merge` doesn't check
-curation; step 6 still applies. Run it before answering "what can I
+match the Status line, never the other way round. `You` doesn't check
+curation; step 5 still applies. Run it before answering "what can I
 review?" and before every `gh pr ready`.
 
 ## Bootstrap the project
@@ -319,7 +321,7 @@ Once, before the first brief:
   expect (drop `--force-with-lease` for a new branch or a fast-forward).
   The one exception is a skill's own push script that takes the branch
   explicitly (e.g. `curate-commits`' `push.sh --branch <branch>`; see
-  step 6). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
+  step 5). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
   macOS's `/usr/bin/git` may be newer than the one on PATH).
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
@@ -373,7 +375,7 @@ Once, before the first brief:
   - Record each one's command line, cwd and start time first.
   - Skip anything recent or still doing work.
   - Never stop processes you didn't start without the user's OK, except
-    the housekeeper of a merged or closed PR (step 8).
+    the housekeeper of a merged or closed PR (step 7).
 - **Merged local branches:**
   - Back up refs first (`git for-each-ref refs/heads > backup`).
   - Delete only branches that are provably merged: listed by
@@ -386,7 +388,7 @@ Once, before the first brief:
 
 - Never stop servers or processes you didn't start. The one exception
   is the housekeeper of a merged or closed PR, for processes running in
-  that PR's worktrees (step 8).
+  that PR's worktrees (step 7).
 - One port per agent, and agents stop their servers at task end. Keep
   track of running dev servers: if a `devports` command is installed, it
   lists each local server's port, worktree and PR. Otherwise use `lsof
@@ -429,7 +431,7 @@ grow with what you learn.
   --show-toplevel`, which follows the installed symlink to its repo);
   if that isn't a git repo, ask the user where the skill lives.
 - That PR goes through the same lifecycle as any other: one
-  `/code-review`, the user's look, ready, then the user merges. Run
+  `/code-review`, ready, the user's look, then the user merges. Run
   `~/.claude/skills/tech-lead/pr-status.sh` from that repo when checking
   it.
 - Rules specific to one project belong in that project's memory or

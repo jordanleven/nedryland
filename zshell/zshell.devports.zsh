@@ -302,25 +302,24 @@ devports_table() {
     state=${pr_states[$sha]}
     checks=${pr_checks[$sha]}
     # Who an open PR waits on: Agents until the latest /code-review line
-    # on its head approves; then You for a draft. A ready, approved PR
-    # waits on CI while its checks run or fail, and is Merge once they
-    # pass. With no checks yet it's CI when the base branch has GitHub
-    # workflows (they haven't registered), else Merge.
+    # on its head approves, and while an approved PR is still a draft
+    # (the lead marks it ready). A ready, approved PR waits on CI while
+    # its checks run or fail, and on You (the user's look, code review
+    # and merge) once they pass. With no checks yet it's CI when the base
+    # branch has GitHub workflows (they haven't registered), else You.
+    # The same rule as tech-lead's pr-status.sh.
     next=
     if (( show_review )) && [[ $pr == \#* ]]
     then
-      if [[ ${pr_verdicts[$sha]} != approved ]]
+      if [[ ${pr_verdicts[$sha]} != approved || $state == draft ]]
       then
         next=Agents
-      elif [[ $state == draft ]]
-      then
-        next=You
       elif [[ $checks == (running|fail) ]]
       then
         next=CI
       elif [[ $checks == pass || ${pr_workflows[$sha]} != workflows ]]
       then
-        next=Merge
+        next=You
       else
         next=CI
       fi
@@ -401,7 +400,6 @@ devports_table() {
     next_col=$(printf '%-6s' "$next")
     case $next in
       You) next_col="${c[bold]}${c[cyan]}$next_col${c[reset]}" ;;
-      Merge) next_col="${c[green]}$next_col${c[reset]}" ;;
       CI) [[ $checks == fail ]] && next_col="${c[red]}$next_col${c[reset]}" || next_col="${c[yellow]}$next_col${c[reset]}" ;;
     esac
     row+=" $pr_col $state_col $checks_col"
