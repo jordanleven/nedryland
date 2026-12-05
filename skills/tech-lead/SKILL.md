@@ -1,6 +1,6 @@
 ---
 name: tech-lead
-description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → ready with a review server → the user's look and CI → rebased and curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
+description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → ready, with a review server when the project has a dev server → the user's look and CI → rebased and curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
 disable-model-invocation: true
 ---
 
@@ -51,8 +51,9 @@ ready, so drafts may run little or no CI; that saves Actions minutes.
         are fine), `changes requested`, or `blockers`.
       - Record it in the PR body's `## Status` section, replacing the
         `pending` line, exactly as `- /code-review: <verdict> on <sha>`.
-        In the same edit, replace `REVIEW_PORT` in the Validation steps
-        with the PR's review port (see "Review servers").
+        In the same edit, if the project has a dev server, replace
+        `REVIEW_PORT` in the Validation steps with the PR's review port
+        (see "Review servers").
         Checks may parse these lines (e.g. a PR-body check that requires
         an approval), so keep the format exact.
       - On `approved`, go straight to step 4. Nits from an approved
@@ -72,13 +73,18 @@ ready, so drafts may run little or no CI; that saves Actions minutes.
       approved on <sha>` (from step 2, or from your check of the fixes
       in step 3), run `~/.claude/skills/tech-lead/pr-status.sh`, add the
       `agent-reviewed` label (see "The agent-reviewed label"), and run
-      `gh pr ready <pr>`. Only you (the lead) mark PRs ready. Then
-      dispatch a `review-<n>` agent on a cheaper model to start the PR's
-      review server (see "Review servers"). Don't wait for the user:
-      their local look and code review happen while the PR is ready,
-      with full CI (e.g. staging deploy and e2e) running. Once the
-      review server answers, tell them it's ready for their look, with
-      the PR's Validation steps and its review port's link.
+      `gh pr ready <pr>`. Only you (the lead) mark PRs ready. Don't
+      wait for the user: their local look and code review happen while
+      the PR is ready, with full CI (e.g. staging deploy and e2e)
+      running.
+      - If the project has a dev server, dispatch a `review-<n>` agent
+        on a cheaper model to start the PR's review server (see "Review
+        servers"). Once it answers, tell the user the PR is ready for
+        their look, with its Validation steps and its review port's
+        link.
+      - If it has none (a library, CLI or config repo), there's no
+        review server. Tell the user right after `gh pr ready` that it's
+        ready for their look, pointing to the Validation steps' commands.
       Changes they ask for go to an agent. A CI failure goes back to an
       agent (see "Failing CI"); bring it back to the user only if the fix
       changes something they'd see. See "Pushes after ready".
@@ -124,8 +130,9 @@ ready, so drafts may run little or no CI; that saves Actions minutes.
 - After any push, add `- /code-review: approved on <new sha>` to Status
   once you've checked the agent's report, so the line follows the head,
   and re-add the `agent-reviewed` label. Until then, remove the label.
-- After any push, have the `review-<n>` agent bring the review worktree
-  up to the new head (see "Review servers").
+- After any push, if the PR has a review server, have the `review-<n>`
+  agent bring the review worktree up to the new head (see "Review
+  servers").
 
 **The agent-reviewed label.** The Status line is the source of truth;
 the `agent-reviewed` label is only a visible, filterable signal of it.
@@ -209,9 +216,10 @@ match the Status line, never the other way round. `You` doesn't check
 curation; step 5 still applies. Run it before answering "what can I
 review?" and before every `gh pr ready`.
 
-**Review servers.** Every PR that's marked ready (step 4) gets a
-running review server, so the user can look without checking anything
-out.
+**Review servers.** In a project with a dev server, every PR that's
+marked ready (step 4) gets a running review server, so the user can look
+without checking anything out. Projects without one (libraries, CLIs,
+config) get none; their Validation steps are commands.
 - **Port.** Each PR gets a stable port derived from its number, so
   several review servers can run at once and links stay valid. By
   default it's a base port plus the PR number mod 1000 (e.g. 3000 + n
@@ -257,6 +265,8 @@ Once, before the first brief:
 3. Write yourself a **brief kit** to paste into every brief:
    - repo path, main branch, and push transport
    - how to select the runtime
+   - whether the project has a dev server (pages to look at), and its
+     command; that decides review servers and `REVIEW_PORT` links
    - build, unit, e2e and lint commands and their gotchas
    - style rules the linters miss
    - commit and PR conventions
@@ -315,16 +325,17 @@ Once, before the first brief:
 - **Every PR body has Validation steps** (never "How to review"). Near
   the top of the PR body (or in the template's own test plan section),
   implementers write 3–5 numbered, imperative steps, each with the full
-  link to the exact page and what the reviewer should see there. Every
-  local link uses the PR's review port (see "Review servers"), because
-  that's where the user looks. The PR number isn't known until the PR
-  is opened, so implementers write the port as `REVIEW_PORT` (e.g.
-  `http://localhost:REVIEW_PORT/<path>`), and you replace it in step 2.
-  Never link an agent's own dev server port or the default dev port.
-  Above the steps goes the branch's preview or staging
-  deploy URL, when there is one. For projects without pages (libraries,
-  CLIs), each step gives the exact command to run and what should
-  happen. Never invent a URL.
+  link to the exact page and what the reviewer should see there. In a
+  project with a dev server, every local link uses the PR's review port
+  (see "Review servers"), because that's where the user looks. The PR
+  number isn't known until the PR is opened, so implementers write the
+  port as `REVIEW_PORT` (e.g. `http://localhost:REVIEW_PORT/<path>`),
+  and you replace it in step 2. Never link an agent's own dev server
+  port or the default dev port. Above the steps goes the branch's
+  preview or staging deploy URL, when there is one. For projects
+  without pages (libraries, CLIs, config), each step gives the exact
+  command to run and what should happen, with no `REVIEW_PORT`. Never
+  invent a URL.
 - **Every PR body has a `## Status` section**, opened with `-
   /code-review: pending`. Only you change it, to exactly `-
   /code-review: <approved | changes requested | blockers> on <sha>`.
