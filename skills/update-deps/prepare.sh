@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ $# -lt 1 ]; then
+usage() {
   echo "Usage: $0 <main-branch> [--new-branch <name>]" >&2
   exit 1
+}
+
+if [ $# -lt 1 ]; then
+  usage
 fi
 
 main_branch=$1
@@ -13,6 +17,9 @@ shift
 while [[ $# -gt 0 ]]; do
   case $1 in
     --new-branch)
+      if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
+        usage
+      fi
       new_branch=$2
       shift 2
       ;;
@@ -28,14 +35,18 @@ git fetch --all
 git checkout "$main_branch"
 git pull
 
-# Source nvm and use the project's Node version
-source ~/.nvm/nvm.sh
-nvm use
+# Switch to the project's Node version when it pins one. This only affects
+# this script's shell; later steps must run `nvm use` themselves.
+if [ -f .nvmrc ] && [ -s "$HOME/.nvm/nvm.sh" ]; then
+  # shellcheck source=/dev/null
+  source "$HOME/.nvm/nvm.sh"
+  nvm use || true
+fi
 
 # Prune remote-tracking refs and delete local merged branches
 git fetch --prune
 git branch --merged "$main_branch" \
-  | grep -v "^\* \|^  ${main_branch}$" \
+  | { grep -v "^\* \|^  ${main_branch}$" || true; } \
   | xargs -r git branch -d
 
 # Optionally create and check out a new branch

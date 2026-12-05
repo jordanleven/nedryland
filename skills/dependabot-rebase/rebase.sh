@@ -10,12 +10,19 @@ if [ "$count" -eq 0 ]; then
 fi
 
 status_lines=()
+failures=0
 while IFS=$'\t' read -r number title; do
   if error=$(gh pr comment "$number" --body "@dependabot rebase" 2>&1 >/dev/null); then
     status_lines+=("- [x] #${number}: ${title}")
   else
     status_lines+=("- [ ] #${number}: ${title} (error: ${error})")
+    failures=$((failures + 1))
   fi
 done < <(echo "$prs_json" | jq -r '.[] | [.number, .title] | @tsv')
 
 printf '%s\n' "${status_lines[@]}"
+
+if [ "$failures" -gt 0 ]; then
+  echo "Failed to comment on ${failures} of ${count} PR(s)." >&2
+  exit 1
+fi

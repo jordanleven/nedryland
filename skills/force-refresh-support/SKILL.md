@@ -113,7 +113,7 @@ Draft the appropriate message based on how long it's been:
 
 **Resetting the clock:** If the reporter replies at any point, the 2-day and 5-day timers reset from Jordan's next reply after that.
 
-**Setting reminders after any Jordan reply:** Whenever Jordan posts a reply and is now waiting on the reporter, automatically run the bundled script without asking — it deletes any existing reminders for these threads and creates both new ones (2-day nudge, 5-day close-out), computing dates and weekday/weekend times itself:
+**Setting reminders after any Jordan reply:** Whenever Jordan posts a reply and is now waiting on the reporter, automatically run the bundled script without asking — it deletes any existing follow-up and close-out reminders for this thread (matched by the thread URL in the reminder body; other threads' reminders are left alone) and creates both new ones (2-day nudge, 5-day close-out), computing dates and weekday/weekend times itself:
 
 ```bash
 ~/.claude/skills/force-refresh-support/set-reminders.sh "{thread_url}" "{last_reply_date}"

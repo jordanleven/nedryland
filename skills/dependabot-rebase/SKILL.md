@@ -10,5 +10,5 @@ Trigger a rebase on all open Dependabot pull requests by posting a comment.
 
 1. Run the bundled script and print its output verbatim — it lists open Dependabot PRs, comments `@dependabot rebase` on each, and prints a checklist (`[x]` on success, `[ ]` with an error note on failure):
    ```
-   ./skills/dependabot-rebase/rebase.sh
+   ~/.claude/skills/dependabot-rebase/rebase.sh
    ```

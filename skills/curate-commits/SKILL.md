@@ -29,7 +29,7 @@ The order commits were *made* is rarely the order they should be *reviewed*. Lik
 #### 1. Survey the current branch
 
 ```
-./skills/curate-commits/survey.sh
+~/.claude/skills/curate-commits/survey.sh
 ```
 
 The script auto-detects the main branch and prints it on the first line — note it for use in subsequent commands (e.g. `git rebase -i <main-branch>`).
@@ -153,7 +153,7 @@ The bar here is higher than for PR curation. If multiple commits all belong to t
 #### 1. Survey the branch
 
 ```
-./skills/curate-commits/survey.sh
+~/.claude/skills/curate-commits/survey.sh
 ```
 
 The script auto-detects the main branch and prints it on the first line — note it for use in subsequent commands (e.g. `git rebase -i <main-branch>`).

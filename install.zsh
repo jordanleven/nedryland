@@ -285,19 +285,41 @@ install_cmux_theme() {
   fi
 
   # Strip the outer braces from the theme file so its contents can be
-  # spliced directly into cmux.json's commented "workspaceColors" block.
+  # spliced directly into cmux.json as a top-level key.
   workspace_colors_block=$(sed '1d;$d' "$cmux_theme_source")
+  cmux_config_updated="$cmux_config.nedryland-tmp"
 
-  CMUX_WORKSPACE_COLORS="$workspace_colors_block" perl -0777 -pi -e '
+  # Remove the commented-out default "workspaceColors" block and insert ours
+  # just before "schemaVersion", so our trailing comma is always followed by a
+  # real key (everything after "schemaVersion" may be commented out). Only
+  # write the result if both patterns matched.
+  if ! CMUX_WORKSPACE_COLORS="$workspace_colors_block" perl -0777 -ne '
     my $block = $ENV{CMUX_WORKSPACE_COLORS};
-    s/  \/\/   "workspaceColors" : \{.*?\/\/   \},/$block,/s
-  ' "$cmux_config"
+    s/  \/\/   "workspaceColors" : \{.*?\/\/   \},\n\n?//s or exit 1;
+    s/^(\s*"schemaVersion"\s*:)/$block,\n$1/m or exit 1;
+    print;
+  ' "$cmux_config" > "$cmux_config_updated"
+  then
+    rm -f "$cmux_config_updated"
+    return 1
+  fi
+
+  cat "$cmux_config_updated" > "$cmux_config"
+  rm -f "$cmux_config_updated"
 }
 
 install_ghostty_theme() {
   ghostty_theme_source="$install_current_directory/themes/Nedryland.ghostty"
   ghostty_themes_directory="$HOME/.config/ghostty/themes"
   ghostty_config="$HOME/.config/ghostty/config"
+
+  # Skip unless Ghostty is installed or already has a config directory.
+  if [ ! -d "/Applications/Ghostty.app" ] \
+    && [ ! -d "$HOME/Applications/Ghostty.app" ] \
+    && [ ! -d "$HOME/.config/ghostty" ]
+  then
+    return 1
+  fi
 
   mkdir -p "$ghostty_themes_directory"
   cp "$ghostty_theme_source" "$ghostty_themes_directory/Nedryland"
@@ -315,8 +337,11 @@ install_ghostty_theme() {
     return 0
   fi
 
-  if ! grep -Fq "theme = Nedryland" "$ghostty_config"
+  # Replace an existing theme setting rather than appending a second one.
+  if grep -Eq '^[[:space:]]*theme[[:space:]]*=' "$ghostty_config"
   then
+    sed -i '' -E 's/^[[:space:]]*theme[[:space:]]*=.*/theme = Nedryland/' "$ghostty_config"
+  else
     printf "theme = Nedryland\n" >> "$ghostty_config"
   fi
 

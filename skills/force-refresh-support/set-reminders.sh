@@ -33,15 +33,20 @@ close_date_raw=$(date -j -v+5d -f "%Y-%m-%d" "$last_reply_date" +"%Y-%m-%d")
 nudge_date=$(format_reminder_date "$nudge_date_raw")
 close_date=$(format_reminder_date "$close_date_raw")
 
-# Delete any existing reminders for these threads before recreating them,
-# so re-runs keep dates accurate instead of piling up duplicates.
-osascript -e '
-tell application "Reminders"
-  set matches to (every reminder whose name is "Follow up on Force Refresh support request" or name is "Close out Force Refresh support request")
-  repeat with r in matches
-    delete r
-  end repeat
-end tell'
+# Delete this thread's existing reminders (matched by the thread URL stored in
+# the body) before recreating them, so re-runs keep dates accurate instead of
+# piling up duplicates. Other threads' reminders are left alone.
+osascript - "$thread_url" <<'APPLESCRIPT'
+on run argv
+  set threadUrl to item 1 of argv
+  tell application "Reminders"
+    set matches to (every reminder whose (name is "Follow up on Force Refresh support request" or name is "Close out Force Refresh support request") and body is threadUrl)
+    repeat with r in matches
+      delete r
+    end repeat
+  end tell
+end run
+APPLESCRIPT
 
 osascript -e "
 tell application \"Reminders\"

@@ -13,20 +13,21 @@ Update dependencies for the project in the current working directory based on op
 
 1. **Prepare the local repository:**
    - Check `git remote show origin` or recent commits to confirm whether the main branch is `master` or `main`.
-   - **Only if there are multiple patch/minor PRs**, run:
+   - **Always** run the prepare script — it fetches, pulls the main branch, prunes, cleans up merged branches, and switches Node versions when the project has an `.nvmrc`:
      ```
-     ./skills/update-deps/prepare.sh <main-branch> --new-branch chore--update-dependencies-<YYYY-MM-DD>
+     ~/.claude/skills/update-deps/prepare.sh <main-branch>
+     ```
+   - **Only if there are multiple patch/minor PRs**, add `--new-branch` so it also creates the dated branch:
+     ```
+     ~/.claude/skills/update-deps/prepare.sh <main-branch> --new-branch chore--update-dependencies-<YYYY-MM-DD>
      ```
      where `<YYYY-MM-DD>` is today's date (e.g. `chore--update-dependencies-2026-02-28`).
-   - **If there is only 1 patch/minor PR (and no majors)**, run without `--new-branch` — the script will still fetch, pull, prune, and clean up merged branches, but won't create a new branch:
-     ```
-     ./skills/update-deps/prepare.sh <main-branch>
-     ```
-     Then check out the existing Dependabot branch directly (same as the major version flow in step 7b):
+   - **If there is only 1 patch/minor PR**, after preparing, check out the existing Dependabot branch directly (same as the major version flow in step 7b):
      ```
      gh pr checkout <number>
      source ~/.nvm/nvm.sh && nvm use
      ```
+     Majors are always handled on their own Dependabot branches in step 7.
 
 2. **Find open Dependabot PRs** using `gh pr list --author "app/dependabot" --state open --json number,title,headRefName`. If there are none, report that and stop.
 
@@ -72,9 +73,11 @@ Update dependencies for the project in the current working directory based on op
 
    **Also check for a changelog script:** look for a `changelog:new` entry in `package.json`'s `scripts`. Note whether it exists — this determines whether the changelog fragment step below applies for the rest of the run.
 
-   **A fragment is only warranted when the update changes what ships.** A fragment is a promise that there is something to release, so dev-only updates (linters, test runners, bundlers, type packages, CI scripts) must not produce one — otherwise fragments pile up and a release goes out with nothing in it. To decide, once the updates are applied, run:
+   **A fragment is only warranted when the update changes what ships.** A fragment is a promise that there is something to release, so dev-only updates (linters, test runners, bundlers, type packages, CI scripts) must not produce one — otherwise fragments pile up and a release goes out with nothing in it. You make this decision later, at the point the fragment would be created (step 6 for the multi-PR branch, step 7b for single-PR/major branches), after the updates are applied — see "Deciding whether a fragment is warranted" below.
+
+   **Deciding whether a fragment is warranted** (run at step 6 / 7b, not now):
    ```
-   ./skills/update-deps/shipped-deps-changed.sh <main-branch>
+   ~/.claude/skills/update-deps/shipped-deps-changed.sh <main-branch>
    ```
    This lists every non-dev package whose resolved version in `package-lock.json` differs from the main branch (npm only — for other package managers, compare the runtime dependency sections of the manifest and lockfile by hand). Treat the output as candidates, not a verdict:
    - **Empty output** → nothing shipped changed. **Skip the fragment.**
@@ -92,7 +95,7 @@ Update dependencies for the project in the current working directory based on op
 
    a. **Cherry-pick all PRs in the batch**, one after the other without testing between them:
       ```
-      ./skills/update-deps/cherry-pick-pr.sh <headRefName>
+      ~/.claude/skills/update-deps/cherry-pick-pr.sh <headRefName>
       ```
       After cherry-picking each PR, confirm the actual new version by reading the relevant entry in `package.json` — PR titles and branch names are frequently stale and may not reflect what was actually committed. Use the `package.json` value as ground truth when reporting what changed.
       **Rewrite the commit message to match project conventions.** Amend immediately after cherry-picking and verify every rule before finalising:
@@ -107,7 +110,7 @@ Update dependencies for the project in the current working directory based on op
       ```
       **Sync the lockfile into every commit.** After amending the commit message, always run:
       ```
-      ./skills/update-deps/sync-lockfile.sh
+      ~/.claude/skills/update-deps/sync-lockfile.sh
       ```
       This ensures the lockfile is never stale in any individual commit (CI checks each commit).
       **Enforce commit message line length.** When writing or amending any commit message, the first line must be 50 characters or fewer, and all subsequent lines must be 72 characters or fewer.
@@ -165,7 +168,7 @@ Update dependencies for the project in the current working directory based on op
    ```
    Then run the build, tests, and linter in parallel one final time. If this fails, investigate before opening a PR.
 
-   **If this is the multi-PR dated branch (batches from step 5), the project has a `changelog:new` script, and the update changes what ships** (both per step 4), generate **one** changelog fragment for the whole branch — not one per dependency. Run it non-interactively selecting the "Dependencies & security" kind (e.g. for `changie`: `npm run changelog:new -- -k "Dependencies & security"`; if the underlying tool doesn't support a non-interactive kind flag, run it interactively and choose "Dependencies & security" when prompted), then commit only the fragment file:
+   **If this is the multi-PR dated branch (batches from step 5) and the project has a `changelog:new` script**, now that all updates are applied run `~/.claude/skills/update-deps/shipped-deps-changed.sh <main-branch>` and decide per step 4 whether the update changes what ships. **If it does**, generate **one** changelog fragment for the whole branch — not one per dependency. Run it non-interactively selecting the "Dependencies & security" kind (e.g. for `changie`: `npm run changelog:new -- -k "Dependencies & security"`; if the underlying tool doesn't support a non-interactive kind flag, run it interactively and choose "Dependencies & security" when prompted), then commit only the fragment file:
    ```
    git add .changes/unreleased/
    git commit -m "docs: Release fragment"
@@ -198,7 +201,7 @@ Update dependencies for the project in the current working directory based on op
    b. **Check out the chosen Dependabot branch:**
       ```
       gh pr checkout <number>
-      nvm use
+      source ~/.nvm/nvm.sh && nvm use
       ```
       After checking out, read the relevant entry in `package.json` and use that as the actual version — PR bodies are frequently stale and may not reflect what's on the branch. Report the real version before proceeding.
       **Rewrite commit message(s) to match project conventions.** For each commit on the branch, verify and fix every rule:
@@ -214,10 +217,10 @@ Update dependencies for the project in the current working directory based on op
       ```
       **Sync the lockfile into the commit** after amending the message:
       ```
-      ./skills/update-deps/sync-lockfile.sh
+      ~/.claude/skills/update-deps/sync-lockfile.sh
       ```
       **Enforce commit message line length.** The first line must be 50 characters or fewer, and all subsequent lines must be 72 characters or fewer.
-      **If the project has a `changelog:new` script and the update changes what ships (per step 4), generate a changelog fragment in its own commit** (same as the patch/minor flow): run it non-interactively selecting "Dependencies & security" (e.g. `npm run changelog:new -- -k "Dependencies & security"` for `changie`), then commit only the fragment file separately:
+      **If the project has a `changelog:new` script**, run `~/.claude/skills/update-deps/shipped-deps-changed.sh <main-branch>` now that the update is applied and decide per step 4 whether it changes what ships. **If it does, generate a changelog fragment in its own commit** (same as the patch/minor flow): run it non-interactively selecting "Dependencies & security" (e.g. `npm run changelog:new -- -k "Dependencies & security"` for `changie`), then commit only the fragment file separately:
       ```
       git add .changes/unreleased/
       git commit -m "docs: Release fragment"
@@ -238,7 +241,7 @@ Update dependencies for the project in the current working directory based on op
 
 8. **Ask the user** if they would like to open a pull request for these changes.
 
-   - **Patch/minor branch (multiple PRs)** — use the `pr-create` skill. The PR title must be **"Dependency Updates"** (always, regardless of what was updated). The body should include:
+   - **Patch/minor branch (multiple PRs)** — use the `pr-create` skill and **explicitly ask it to open the PR as ready for review (not a draft)** — `pr-create` opens drafts by default, and step 9 needs CI to run on a ready PR. The PR title must be **"Dependency Updates"** (always, regardless of what was updated). The body should include:
      - The full list of dependency updates (package name, old version → new version, Dependabot PR reference)
      - Any other commits on the branch that are unrelated to dependency updates, listed separately so reviewers are aware of them
      - Open the PR with the branch's individual commits intact — **do not collapse before opening the PR**. Collapsing only happens in step 9, after checks pass.
@@ -264,7 +267,7 @@ Update dependencies for the project in the current working directory based on op
    b. **If any check fails:** do **not** collapse. Report the failing check and investigate, using the per-dependency commits to isolate the cause.
    c. **If all checks pass:** ask if the user would like to collapse the branch's commits into a single `chore: Update dependencies` commit. If yes, run:
       ```
-      ./skills/update-deps/collapse-into-one.sh <main-branch>
+      ~/.claude/skills/update-deps/collapse-into-one.sh <main-branch>
       git push --force-with-lease
       ```
       This squashes everything on the branch (each dependency commit and the release fragment commit, if there is one) down to one commit with that exact message — matching the `curate-commits` "curate for main" convention. If no, leave the branch's commits as-is.
