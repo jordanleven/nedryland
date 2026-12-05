@@ -222,34 +222,62 @@ without checking anything out. Projects without one (libraries, CLIs,
 config) get none; their Validation steps are commands.
 - **Port.** Each PR gets a stable port derived from its number, so
   several review servers can run at once and links stay valid. By
-  default it's a base port plus the PR number mod 1000 (e.g. 3000 + n
-  mod 1000, so PR #1234 serves on 3234). A project can set its own base
-  and scheme in its `CLAUDE.md` or your memory; pick a base clear of
-  the default dev port. Agents' own dev servers use ports outside that
-  range.
+  default it's a base port plus the PR number mod 1000 (e.g. 4000 + n
+  mod 1000, so PR #1234 serves on 4234). When n mod 1000 is 0 (PR
+  #1000, #2000), the port is the base itself, so keep the whole range
+  from the base to base + 999 clear, including the base. A project can
+  set its own base and scheme in its `CLAUDE.md` or your memory; pick a
+  range clear of the default dev port. Agents' own dev servers use
+  ports outside that range.
+- **If the port is taken,** the agent finds who holds it: the listener's
+  PID (`lsof -nP -iTCP:<port> -sTCP:LISTEN -t`), then its cwd (`lsof -a
+  -p <pid> -d cwd -Fn`).
+  - If the cwd is in this PR's own `pr-<n>-review` worktree, it's this
+    PR's review server: reuse it if the worktree is on the current head
+    and the server answers, or stop and restart it.
+  - Anything else (e.g. the review server of a PR 1000 numbers away),
+    it leaves alone, and stops and reports. You pick a free port for
+    this PR, tell the agent, and rewrite the PR body's local links to
+    that port.
 - **The `review-<n>` agent** (on a cheaper model) fetches the PR's
   branch and adds a worktree under Claude's scratch directory named
   `pr-<n>-review`, on the PR's real branch, not detached (`git
   worktree add <path> <branch>`, creating the local branch from
   `origin/<branch>` if needed). If the branch is checked out elsewhere,
-  or its local branch has commits the remote doesn't, it stops and
-  asks. It installs dependencies, copies the local env files the
-  project's docs call for, and starts the dev server on the PR's
-  review port, detached so it outlives the agent (e.g. `nohup <dev
-  command> > <log> 2>&1 &`). If the port is already taken, it stops and
-  reports rather than picking another, since the Validation steps link
-  it. It checks the port answers, then reports the URL, PID and log
-  path, and leaves the server running.
+  it stops and asks. Then:
+  - **It serves the PR's head.** An existing local branch may be stale,
+    so the agent checks it equals `origin/<branch>`. If it's behind, it
+    runs `git merge --ff-only origin/<branch>`; if it has commits the
+    remote doesn't (ahead or diverged), it stops and asks.
+  - **It installs dependencies from the frozen lockfile** (`npm ci`,
+    `pnpm install --frozen-lockfile`, `yarn install --immutable`, or
+    the project's equivalent), so no tracked file changes.
+  - **It copies the local env files** the project's docs call for, and
+    records each copy in the worktree's git dir, one line per file with
+    the copy's path in the worktree, a tab, and its source's absolute
+    path: `printf '%s\t%s\n' <copy> <source> >> "$(git rev-parse
+    --git-dir)/review-env-copies"`. The housekeeper uses this to delete
+    unchanged copies.
+  - **It starts the dev server** on the PR's review port, detached so it
+    outlives the agent, with its log outside the worktree, next to it in
+    the scratch directory (e.g. `nohup <dev command> >
+    <scratch>/pr-<n>-review.log 2>&1 &`). A rewritten lockfile or a log
+    in the worktree would look like uncommitted work, and keep the
+    worktree from being removed after merge.
+  - It checks the port answers, then reports the URL, PID and log path,
+    and leaves the server running.
 - **After a push** to the PR, reuse the agent to update the worktree:
   `git fetch origin <branch>`, then `git merge --ff-only
   origin/<branch>`, or `git reset --keep origin/<branch>` after a
-  rebase or curate. Restart the server if dependencies changed. A
-  worktree left behind the head won't match the PR in `devports`.
+  rebase or curate. If dependencies changed, it reinstalls from the
+  frozen lockfile and restarts the server. A worktree left behind the
+  head won't match the PR in `devports`.
 - The review server is the one server an agent leaves running at task
   end; it counts as one your agents started. The housekeeper stops it
   and removes `pr-<n>-review` after the PR merges or closes (step 7).
 - While the review worktree holds the branch, the user can't check that
-  branch out elsewhere; they use the review worktree instead.
+  branch out elsewhere; they use the review worktree instead. It's the
+  only worktree that holds a branch.
 
 ## Bootstrap the project
 
@@ -364,10 +392,12 @@ Once, before the first brief:
 - **Detached worktrees only** (`git worktree add --detach`), except
   the review worktree, which is on the PR's real branch (see "Review
   servers"). All go under Claude's scratch directory so
-  `sweep-worktrees.sh` can find them, and are named for the PR and role so they can be found after a merge: the
-  implementer starts in `<branch>-impl` and renames it to `pr-<n>-impl`
-  once the PR exists; other roles use `pr-<n>-<role>`. Push with a
-  refspec so the user can always check out any branch.
+  `sweep-worktrees.sh` can find them, and are named for the PR and role
+  so they can be found after a merge: the implementer starts in
+  `<branch>-impl` and renames it to `pr-<n>-impl` once the PR exists;
+  other roles use `pr-<n>-<role>`. Push with a refspec, so agents'
+  worktrees never hold a branch and the user can check out any branch
+  except one its review worktree holds.
 - While an agent works in a worktree, it keeps it locked (`git worktree
   lock --reason "<agent name>" <path>`), and unlocks it before removing
   it. The sweep can't see an agent that's between commands, but it
