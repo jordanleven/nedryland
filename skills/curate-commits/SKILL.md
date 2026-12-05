@@ -12,6 +12,8 @@ Start by asking the user which mode to use:
 
 Wait for the user's answer, then follow the instructions for that mode below.
 
+Both modes use scripts bundled with this skill in `~/.claude/skills/curate-commits/`. Run them from the repo being curated. If HEAD is detached, pass the branch being curated as `--branch <name>` to `lease.sh`, `push.sh` and `mark-curated.sh` (see [Pushing safely](#pushing-safely)).
+
 ---
 
 ## Mode 1: Regular curation
@@ -29,10 +31,10 @@ The order commits were *made* is rarely the order they should be *reviewed*. Lik
 #### 1. Survey the current branch
 
 ```
-~/.claude/skills/curate-commits/survey.sh
+~/.claude/skills/curate-commits/survey.sh [<base>]
 ```
 
-The script auto-detects the main branch and prints it on the first line — note it for use in subsequent commands (e.g. `git rebase -i <main-branch>`).
+Pass the PR's base when you know it (e.g. `origin/main`, or `origin/<baseRefName>` for a stacked PR). Without it, the script uses `origin/HEAD`, then `origin/main` (or trunk, mainline, default, master), before any local branch, since a stale local `main` would list main's own commits as the branch's. It prints the base it used on the first line — use exactly that for `<main-branch>` in the commands below (e.g. `git rebase -i <main-branch>`).
 
 Review all commits on the branch relative to main. Identify:
 - Commits that cover multiple ideas and should be split
@@ -63,11 +65,14 @@ The plan must list every commit currently on the branch and the proposed action 
 
 #### 3. Execute after approval
 
-Once the user approves the plan, run:
+Once the user approves the plan, record the lease for the push in step 7, then rebase:
 
 ```
+~/.claude/skills/curate-commits/lease.sh
 git rebase -i <main-branch>
 ```
+
+`lease.sh` prints one line on stdout: the remote branch's SHA, or `none` if the remote has no such branch yet. Note it for step 7. If `lease.sh` fails, stop and tell the user why. See [Pushing safely](#pushing-safely) for what it checks.
 
 Apply the approved operations. When resolving merge conflicts during rebase, ask: *"How would I have made this change had the preceding commits already been in place?"*
 
@@ -122,13 +127,15 @@ Use the Conventional Commits format:
 
 #### 7. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, use:
+**Do not push unless the user explicitly asks you to.** When asked, push with the line `lease.sh` printed in step 3 (a SHA, or `none`):
 
 ```
-git push --force-with-lease --force-if-includes
+~/.claude/skills/curate-commits/push.sh <recorded-lease>
 ```
 
-**Never use `--force` alone.** `--force-with-lease --force-if-includes` is the only acceptable option: it rejects the push if someone else has pushed commits to your branch that you don't have locally, preventing you from silently overwriting their work.
+Do not push any other way. See [Pushing safely](#pushing-safely).
+
+This mode only pushes. It never comments on the PR or labels it: the `curated` mark is for history that is ready for main, which only Mode 2 produces.
 
 #### 8. Summarize the result
 
@@ -153,10 +160,10 @@ The bar here is higher than for PR curation. If multiple commits all belong to t
 #### 1. Survey the branch
 
 ```
-~/.claude/skills/curate-commits/survey.sh
+~/.claude/skills/curate-commits/survey.sh [<base>]
 ```
 
-The script auto-detects the main branch and prints it on the first line — note it for use in subsequent commands (e.g. `git rebase -i <main-branch>`).
+Pass the PR's base when you know it (e.g. `origin/main`, or `origin/<baseRefName>` for a stacked PR). Without it, the script uses `origin/HEAD`, then `origin/main` (or trunk, mainline, default, master), before any local branch, since a stale local `main` would list main's own commits as the branch's. It prints the base it used on the first line — use exactly that for `<main-branch>` in the commands below (e.g. `git rebase -i <main-branch>`).
 
 Group every commit by idea. Common groupings:
 - All commits for a single feature or fix → one commit
@@ -184,11 +191,14 @@ The plan must list every commit currently on the branch, grouped by the proposed
 
 #### 3. Execute after approval
 
-Once the user approves, run:
+Once the user approves, record the lease for the push in step 5, then rebase:
 
 ```
+~/.claude/skills/curate-commits/lease.sh
 git rebase -i <main-branch>
 ```
+
+`lease.sh` prints one line on stdout: the remote branch's SHA, or `none` if the remote has no such branch yet. Note it for step 5. If `lease.sh` fails, stop and tell the user why. See [Pushing safely](#pushing-safely) for what it checks.
 
 Apply the approved operations. When resolving merge conflicts during rebase, ask: *"How would I have made this change had the preceding commits already been in place?"*
 
@@ -221,14 +231,63 @@ When squashing multiple commits into one, write a unified message that captures 
 
 #### 5. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, use:
+**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR with the line `lease.sh` printed in step 3 (a SHA, or `none`):
 
 ```
-git push --force-with-lease --force-if-includes
+~/.claude/skills/curate-commits/mark-curated.sh <recorded-lease>
 ```
 
-**Never use `--force` alone.** `--force-with-lease --force-if-includes` is the only acceptable option: it rejects the push if someone else has pushed commits to your branch that you don't have locally, preventing you from silently overwriting their work.
+Do not push any other way in this mode, and do not split the push from the marking. See [Pushing safely](#pushing-safely) and [Mark the PR as curated](#mark-the-pr-as-curated).
 
 #### 6. Summarize the result
 
 After curating, output a summary of the final commit list (one line per commit) and a brief explanation of what was consolidated and why the resulting history is the right shape for main.
+
+---
+
+## Pushing safely
+
+Both modes push through `push.sh`, which `mark-curated.sh` also calls. `lease.sh`, `push.sh` and `mark-curated.sh` all source `destination.sh`, so they agree on where the push goes.
+
+- **The destination is the branch's push destination, not its upstream.** It is `@{push}`, which follows `branch.<name>.pushRemote`, `remote.pushDefault` and `push.default`. A branch made with `git checkout -b feat origin/main` has `origin/main` as its upstream, and pushing there would rewrite main. If `@{push}` does not resolve, the destination is a branch of the same name on `branch.<name>.pushRemote`, `remote.pushDefault` or `origin`, unless `push.default` is `nothing`: then the scripts refuse and ask for `--branch`. Whether the destination exists is asked of the remote with `git ls-remote`, never read from the local tracking ref, which can be stale or, in a single-branch clone, missing.
+- **The destination must have the branch's own name.** If `@{push}` names another branch (with `push.default=upstream`, a branch made from `origin/release` pushes to `release`), the scripts refuse unless `--branch` names that branch explicitly.
+- **`--branch <name>` names the destination explicitly.** It is required when HEAD is detached, and must come first: `lease.sh --branch <name>`, `push.sh --branch <name> [<lease>]`, `mark-curated.sh --branch <name> [<lease> | --mark-only]`. The destination is then `<remote>/<name>`, where the remote is `branch.<name>.pushRemote`, `remote.pushDefault` or `origin`, and the push is `HEAD:refs/heads/<name>`. Pass the same `--branch` to every script in one curation. Without it, a detached HEAD stops the script with a message that mentions `--branch`.
+- **The default branch is never a destination.** The scripts refuse, and push nothing, if the destination is the branch GitHub reports as default (`gh repo view HOST/OWNER/REPO`) or the branch the remote's `HEAD` points at. If neither is known, they refuse `main`, `master`, `trunk`, `mainline` and `default`.
+- **Neither is the PR's base.** If the destination repo has an open PR from the branch being curated whose base is the destination, the scripts refuse. If `gh` cannot answer, this check is skipped and the others still apply.
+- **`lease.sh` runs before the rebase** and prints one line on stdout. If the remote has the destination branch, it fetches it into the tracking ref (creating the ref if needed) and prints its SHA, but only if that SHA is in the branch's history or in the branch's reflog (the `HEAD` reflog when detached). The reflog case covers curating again after an earlier curation that was never pushed, the same check `--force-if-includes` makes. It fails if the fetch fails or the remote has commits the branch never had; the user must bring them in before curating. If the remote has no such branch yet, it prints `none` (and a note on stderr): pass `none`, or nothing, and the push creates it.
+- **With a destination,** `push.sh` pushes there explicitly, with `--force-with-lease=refs/heads/<branch>:<recorded SHA>`. The push is rejected if anyone has pushed since `lease.sh` ran, and the lease never covers a commit the rebase dropped. Passing `none` when the branch now exists stops the push: run `lease.sh` again.
+- **Without one,** `push.sh` runs `git push <remote> HEAD:refs/heads/<branch>`, adding `-u` only if HEAD is on a branch with no upstream, so a triangular setup keeps tracking its base. It does not force, so git rejects it if someone created that branch first.
+- **The SHA must be a full object name,** 40 hex characters, or 64 in a SHA-256 repo.
+- **Never use `--force` alone, or a bare `--force-with-lease`.** A background fetch can move what a bare lease compares against, so it can overwrite a collaborator's work.
+- **The commands do not use `--force-if-includes`.** The pinned lease already gives the protection it adds, and git before 2.30 rejects it as an unknown option and pushes nothing.
+- **Errors are explicit.** A detached HEAD without `--branch`, a remote with no URL or a missing SHA stops the script with a message, never silently.
+
+## Mark the PR as curated
+
+Only Mode 2 does this. `mark-curated.sh` runs these steps in order:
+
+1. **Checks for `jq` and `gh` auth.** If either is missing, the script stops before pushing.
+2. **Pushes** through `push.sh`. If the push fails, nothing else runs.
+3. **Finds the open PR whose head is exactly where it pushed:** the destination branch name, from a head repo owned by the push remote's owner. That matches fork PRs pushed through a triangular setup, and skips someone else's fork PR with the same branch name. Merged or closed PRs are never marked. If there is no match, it prints `No open PR for <owner>:<branch>; pushed but not marked.` and exits 0. Tell the user.
+4. **Posts the marker comment** with the new head SHA. It reads every page of comments. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains.
+5. **Adds the `curated` label** last. It creates the label only when `repos/{owner}/{repo}/labels/curated` returns 404, so a repo's own color and description are kept.
+
+The order matters because of a race. In repos with a drop-label Action, such as jordanleven.com, every push triggers the Action, which waits up to 60 seconds for a marker comment naming the new head before it removes the `curated` label. The push and the comment share one script so the comment lands inside that window, and the comment goes before the label, so the Action finds a matching marker and the label survives.
+
+If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked. Once the problem is fixed, mark the PR without pushing again:
+
+```
+~/.claude/skills/curate-commits/mark-curated.sh --mark-only
+```
+
+`--mark-only` checks gh auth, then marks the current head, but only if HEAD is exactly the tip of the remote branch, as `git ls-remote` reports it. Otherwise it stops without marking anything. If the push used `--branch <name>`, pass it here too.
+
+### Rules
+
+- **Use the user's own `gh` auth.** Never set `GH_TOKEN` or `GITHUB_TOKEN` or use any other token. The Action only trusts marker comments from the `jordanleven` account.
+- **Keep the marker out of history.** Never put it in the PR body or in commit messages, where squash merges would carry it into main.
+- **Do not change the marker's wording.** Other tools match the first line `<!-- curate-commits -->` and the second line `Curated for main at <full SHA>.` exactly.
+
+### When the mark goes stale
+
+The mark applies only to the exact SHA it names, so any later push makes it stale. In repos with a drop-label Action, such as jordanleven.com, that Action removes the `curated` label on the next push. Repos without one keep the label until someone curates again, so there a stale label can stay on the PR. After pushing review fixes, curate for main again: the new push refreshes the comment with the new SHA and puts the label back.
