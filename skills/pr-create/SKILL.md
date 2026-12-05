@@ -20,7 +20,7 @@ Open a pull request for the current branch.
    - Be succinct: describe what the PR does, not how it does it
 
 3. **Fill out the PR body:**
-   - If a template exists, keep every section unless the template marks it optional, and fill each with real content from the commits and diff. Delete optional sections that don't apply. If a required section doesn't apply, say why in one sentence (e.g. "No UI changes, so no screenshots."). Never leave placeholders or write a bare "N/A".
+   - If a template exists, keep every section unless the template marks it optional, and fill each with real content from the commits and diff. Delete optional sections that don't apply. If a required section doesn't apply, say why in one sentence (e.g. "No UI changes, so no screenshots."). Never leave placeholders (except a `REVIEW_PORT` a calling skill asks for; see Rules) or write a bare "N/A".
    - If no template exists, write a body that covers: what changed and why.
    - Include **Validation steps** (see Rules): near the top, or, if the template has a test plan or "how to test" section, in that section wherever it sits, rather than adding a second one.
    - Always end the body with a `## Status` section holding `- /code-review: pending`. If the template already has a review status line, write `- /code-review: pending` there, and make sure it sits under a `## Status` heading. If there's no template, or the template has no such line, add the section yourself:
@@ -60,7 +60,8 @@ Open a pull request for the current branch.
 - **Required sections get real content.** If a section asks for a test plan, write one based on what actually changed. If it asks for context, provide it from the commits.
 - **Keep it short:** aim for about 250 words for a typical PR. The reviewer has the diff, so don't narrate it: no lists of files or classes, and no test counts that CI or coverage bots already post. Required template sections, Validation steps, and content a calling skill asks for (such as a list of dependency updates) come first; trim everything else to fit.
 - **Validation steps** are 3–5 numbered, imperative steps for the reviewer (fewer for a trivial change). Each gives the full link to the exact page and what they should see there.
-  - Local links always use the project's default dev server port (e.g. `http://localhost:3000/<path>`): the user checks the branch out and runs it there. Never link an agent's dev server port.
+  - Local links use the project's default dev server port (e.g. `http://localhost:3000/<path>`): the user checks the branch out and runs it there. Never link an agent's dev server port.
+  - If a calling skill or the user gives the port the reviewer will use (e.g. a per-PR review server), use that port instead. If they ask for the `REVIEW_PORT` placeholder because the port isn't known until the PR exists, write it literally (e.g. `http://localhost:REVIEW_PORT/<path>`) and leave it for them to fill in.
   - If the branch has a preview or staging deploy, list its URL above the steps.
   - For projects without pages (libraries, CLIs, config), each step gives the exact command or action to try and what should happen.
 
