@@ -6,14 +6,39 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$script_dir/destination.sh"
 marker='<!-- curate-commits -->'
 
+# Usage: mark-curated.sh [--branch <name>] [<lease-sha>]
+#        mark-curated.sh [--branch <name>] --mark-only
+usage="Usage: $0 [--branch <name>] [<lease-sha> | --mark-only]"
+opt_branch=
 mark_only=false
-[ "${1:-}" != "--mark-only" ] || mark_only=true
+lease=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --branch)
+      [ $# -ge 2 ] && [ -n "$2" ] || curate_die "--branch needs a branch name"
+      opt_branch=$2
+      shift 2
+      ;;
+    --mark-only)
+      mark_only=true
+      shift
+      ;;
+    *)
+      [ -z "$lease" ] || curate_die "$usage"
+      lease=$1
+      shift
+      ;;
+  esac
+done
+! { $mark_only && [ -n "$lease" ]; } || curate_die "$usage"
 
+retry="$0"
+[ -z "$opt_branch" ] || retry="$retry --branch $opt_branch"
 fail() {
   if $mark_only; then
-    curate_die "$1. The PR is not marked as curated. Fix the problem, then run: $0 --mark-only"
+    curate_die "$1. The PR is not marked as curated. Fix the problem, then run: $retry --mark-only"
   fi
-  curate_die "$1. The branch is pushed, but the PR is not marked as curated. Fix the problem, then run: $0 --mark-only"
+  curate_die "$1. The branch is pushed, but the PR is not marked as curated. Fix the problem, then run: $retry --mark-only"
 }
 
 # Check tools and gh auth before pushing, so a problem stops before the
@@ -22,18 +47,19 @@ command -v jq >/dev/null || curate_die "jq is required. Nothing was pushed"
 me=$(gh api user --jq .login) || curate_die "Could not read the gh user. Nothing was pushed"
 [ -n "$me" ] || curate_die "gh returned an empty user. Nothing was pushed"
 
-curate_resolve_dest
+curate_resolve_dest "$opt_branch"
 
 if $mark_only; then
   # Recovery after a failed marking: mark the head that is already pushed.
   # curate_resolve_dest read dest_sha from the remote with ls-remote.
-  [ $# -eq 1 ] || curate_die "Usage: $0 --mark-only"
   [ -n "$dest_sha" ] ||
     curate_die "${dest_remote}/${dest_branch} does not exist on the remote. Nothing was marked"
   [ "$dest_sha" = "$(git rev-parse HEAD)" ] ||
     curate_die "HEAD is not the tip of ${dest_remote}/${dest_branch}. Nothing was marked"
+elif [ -n "$opt_branch" ]; then
+  "$script_dir/push.sh" --branch "$opt_branch" ${lease:+"$lease"}
 else
-  "$script_dir/push.sh" "$@"
+  "$script_dir/push.sh" ${lease:+"$lease"}
 fi
 
 # Post the marker comment right after the push: a repo Action waits at most
@@ -49,7 +75,7 @@ prs=$(gh pr list --head "$dest_branch" --state open \
   --json number,headRefName,headRepositoryOwner) ||
   fail "Could not look up the PR for ${dest_branch}"
 pr=$(printf '%s' "$prs" | jq -r --arg branch "$dest_branch" --arg owner "$head_owner" \
-  '[.[] | select(.headRefName == $branch and (.headRepositoryOwner.login | ascii_downcase) == $owner)][0].number // empty') ||
+  '[.[] | select(.headRefName == $branch and ((.headRepositoryOwner.login // "") | ascii_downcase) == $owner)][0].number // empty') ||
   fail "Could not read the PR list for ${dest_branch}"
 if [ -z "$pr" ]; then
   echo "No open PR for ${head_owner}:${dest_branch}; pushed but not marked."
