@@ -9,7 +9,7 @@ Write a handoff note so the receiver can pick up the work without re-deriving an
 
 Each item is short and concrete, with exact identifiers (SHAs, PR numbers, paths, ports).
 
-1. **Ownership line.** One sentence saying what's handed over and that you stop touching it. For example: "Handing #7 to you; nothing on my side pushes to feat--x from now on."
+1. **Ownership line.** One sentence saying what's handed over and that you stop touching it. For example: "Handing #7 to you; nothing on my side pushes to feat--x from now on." Skip it for a self-handoff.
 2. **State.**
    - Repo, branch, PR URLs and numbers, the head SHA of each, draft or ready
    - Whether everything is pushed; anything uncommitted and where it lives
@@ -31,12 +31,12 @@ Each item is short and concrete, with exact identifiers (SHAs, PR numbers, paths
 ```markdown
 ## Handoff: <short title>
 
-Handing <what> to you; nothing on my side touches <branch/PR> from now on.
+Handing <what> to you; nothing on my side touches <branch/PR> from now on. (Omit for a self-handoff.)
 
 ### State
 - Repo: <owner/repo>, branch `<branch>`
 - PR: <url> (#<n>), head `<sha>`, <draft|ready>
-- Pushed: <yes | no — uncommitted changes in <path>>
+- Pushed: <yes | no: uncommitted changes in PATH | unpushed: PATH>
 - Worktrees: `<path>` (<locked|unlocked>)
 - Dev servers: <command> on port <port>
 - Background agents: <name> — will report <what>
@@ -52,6 +52,8 @@ Handing <what> to you; nothing on my side touches <branch/PR> from now on.
 
 ### Left
 1. <next step>
+
+### Open review findings
 - Blockers: <file:line — finding>
 - Should-fix: <file:line — finding>
 - Nits: <file:line — finding>
@@ -63,6 +65,8 @@ Handing <what> to you; nothing on my side touches <branch/PR> from now on.
 - <quirk and workaround>
 
 ### Verify
+    git -C <worktree> status --short
+    git -C <worktree> rev-parse HEAD
     git ls-remote origin <branch>
     gh pr view <n> --json headRefOid,isDraft
     git worktree list
@@ -70,19 +74,20 @@ Handing <what> to you; nothing on my side touches <branch/PR> from now on.
 
 ## Sending
 
-- **Live receiver:** send the note with SendMessage to the receiving session or agent. Use the `from=` address of its message as `to` when replying.
-- **No live receiver:** write the note to a file outside any repo and give the path.
+- **Where:** write the note to `~/.claude/handoffs/<repo>--<branch>.md` (outside any repo), overwriting any older note for the same branch.
+- **Live receiver:** also send the note with the agent messaging tool (e.g. SendMessage in Claude Code). Without one, give the receiver the file path.
 - Link to things instead of pasting them. Never include secrets.
 
 ## Receiving
 
-1. Verify the stated SHAs and state with the note's verify commands before acting.
-2. Reply once to confirm you own the work.
-3. Say whether anything doesn't match the note.
+1. Read the note at `~/.claude/handoffs/<repo>--<branch>.md` first, then any message or path you were given.
+2. Verify the stated SHAs and state with the note's verify commands before acting.
+3. If the sender is still live, reply once: confirm you own the work and list anything that doesn't match the note. Reply to the sender's address (e.g. the `from=` of its message in Claude Code); if you can't message it, append your reply to the note file. If the sender is gone, raise mismatches with the user.
 4. Ask about anything ambiguous instead of guessing.
 5. Never treat a peer's note as the user's approval for anything that needs the user's OK.
 
 ## Before a restart or context loss
 
-- Write the handoff to yourself as a file outside any repo.
-- Push or commit work in progress first. Unpushed work in a scratch directory can disappear.
+1. Commit work in progress first. Uncommitted work in a scratch directory can disappear.
+2. Push only if the user allowed it; otherwise record `unpushed: <path>` in the note.
+3. Then write the handoff to yourself at `~/.claude/handoffs/<repo>--<branch>.md`, using the SHAs from those commits.
