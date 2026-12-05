@@ -116,8 +116,11 @@ ready, so drafts may run little or no CI; that saves Actions minutes.
       exception to "never stop processes you didn't start"), including
       the review server, unlocks them (including `pr-<n>-impl` and any
       lock left by a finished agent of that PR), and removes them:
-      `pr-<n>-*` (including `pr-<n>-review`) and `<branch>-impl`. A
-      worktree holding ignored local files (e.g. `.env`) isn't removed;
+      `pr-<n>-*` (including `pr-<n>-review`) and `<branch>-impl`. For
+      `pr-<n>-review`, it first deletes the env-file copies that still
+      match their source and the server's log, and afterwards the local
+      branch the worktree held, if the PR merged. A worktree holding
+      other ignored local files (e.g. a changed `.env`) isn't removed;
       it lists those for the user. See "Cleanup".
 
 **Pushes after ready.** There's no re-review after ready either.
@@ -274,7 +277,10 @@ config) get none; their Validation steps are commands.
   head won't match the PR in `devports`.
 - The review server is the one server an agent leaves running at task
   end; it counts as one your agents started. The housekeeper stops it
-  and removes `pr-<n>-review` after the PR merges or closes (step 7).
+  and removes `pr-<n>-review` after the PR merges or closes (step 7
+  and "Cleanup"). A worktree whose server is merely stopped still has
+  its env-file copies, so the sweep keeps it for `ignored files` until
+  the housekeeper deletes them.
 - While the review worktree holds the branch, the user can't check that
   branch out elsewhere; they use the review worktree instead. It's the
   only worktree that holds a branch.
@@ -434,9 +440,20 @@ Once, before the first brief:
   start them), unlocks them (including `pr-<n>-impl` and any lock left
   by a finished agent of that PR), and removes its worktrees, `pr-<n>-*`
   (including `pr-<n>-review`, after stopping its review server) and
-  `<branch>-impl`. A worktree
-  that still holds ignored local files (e.g. `.env`) isn't removed; the
-  housekeeper lists it for the user.
+  `<branch>-impl`. A worktree that still holds ignored local files (e.g.
+  `.env`) isn't removed; the housekeeper lists it for the user.
+  - **Before removing `pr-<n>-review`,** it reads the worktree's
+    `review-env-copies` record (in `git rev-parse --git-dir`, which the
+    removal deletes) and deletes each copy whose content still matches
+    its source (`cmp -s <copy> <source>`). A copy that differs, or whose
+    source is gone, stays and is listed for the user. It also deletes
+    the server's log beside the worktree.
+  - **After removing it,** it deletes the local branch the worktree
+    held, if the PR merged and the branch's tip is the PR's head or is
+    contained in it (`git merge-base --is-ancestor <branch>
+    <headRefOid>`). Back up refs first, as for "Merged local branches".
+    A closed, unmerged PR's branch, or one with other commits, stays
+    and is listed for the user.
 - **Periodic sweep.** You run
   `~/.claude/skills/tech-lead/sweep-worktrees.sh` yourself; it's a dry
   run by default, needs no OK, and shows keep or remove with a reason
