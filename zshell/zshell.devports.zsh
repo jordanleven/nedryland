@@ -12,7 +12,9 @@
 # also shows whether each PR is rebased and curated, and who it's
 # waiting on, with PRs waiting on you first. --wide keeps every column,
 # and --watch redraws the table every 60 seconds, or every N with
-# --watch N.
+# --watch N, fetching base branches at most every 5 minutes. Each server
+# shows its lowest port; its other ports show too, unless above 9999
+# (Vite's HMR and devtools sockets).
 
 DEVPORTS_USAGE="Usage: devports [-R owner/repo] [--no-pr] [--no-color] [--no-clear] [--wide] [--watch [seconds]]"
 
@@ -54,14 +56,16 @@ devports_clip() {
 
 
 # Prints the table, header first. Takes show_pr, use_color, tty, fit,
-# cols, repo, repo_common_dir, main_worktree and the remote that points
-# at repo (empty for none), and returns 1 when the GitHub lookup failed,
-# after printing the table without PR details.
+# cols, repo, repo_common_dir, main_worktree, the remote that points at
+# repo (empty for none) and whether to fetch the PRs' base branches from
+# it, and returns 1 when the GitHub lookup failed, after printing the
+# table without PR details.
 devports_table() {
   emulate -L zsh
 
   local -i show_pr=$1 use_color=$2 tty=$3 fit=$4 cols=$5
   local repo="$6" repo_common_dir="$7" main_worktree="$8" remote="$9"
+  local -i do_fetch=${10:-1}
   local -i failed=0
 
   # Empty when color is off, so the same printf serves both modes.
@@ -79,16 +83,18 @@ devports_table() {
   # PR, the PR below it) and a one-word check summary: fail beats running
   # beats pass; no checks at all leaves it blank. On a terminal, CURATED
   # needs the curated label and the viewer's newest curate-commits
-  # comment naming the head, and NEXT reads the body's latest
-  # /code-review line on the head. REBASED compares each open PR with its
-  # base branch's tip on the remote for repo, so that's fetched first.
+  # comment naming the head (no such comment leaves it blank, since not
+  # every repo curates), and NEXT reads the body's latest /code-review
+  # line on the head and whether the base branch has GitHub workflows.
+  # REBASED compares each open PR with its base branch's tip on the
+  # remote for repo, so just those branches are fetched, without ever
+  # prompting for credentials.
   local -i show_review=$(( tty && show_pr ))
-  local -A prs pr_states pr_bases pr_checks pr_curated pr_verdicts
+  local -A prs pr_states pr_bases pr_checks pr_curated pr_verdicts pr_workflows
   local line pulls
   local -a fields
   if (( show_pr ))
   then
-    (( show_review )) && [[ -n $remote ]] && git fetch --quiet "$remote" 2>/dev/null
     if pulls=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -f query='
       query($owner: String!, $name: String!) {
         viewer { login }
@@ -99,6 +105,7 @@ devports_table() {
           open: pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
             nodes {
               number headRefOid isDraft baseRefName body
+              baseRef { target { ... on Commit { file(path: ".github/workflows") { type } } } }
               labels(first: 20) { nodes { name } }
               comments(last: 100) { nodes { author { login } body } }
               commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
@@ -121,7 +128,7 @@ devports_table() {
       | ([(.body // "") | split("\n")[] | capture("^\\s*- /code-review(?: \\(agent [^)]*\\))?: (?<verdict>approved|changes requested|blockers) on (?<sha>[0-9a-f]{7,40})"; "i")
           | select(.sha | ascii_downcase | . as $sha | $head | startswith($sha)) | .verdict | ascii_downcase | gsub(" "; "-")]
          | last // "none") as $verdict
-      | "open \($head) \(.number) \(if .isDraft then "draft" else "ready" end) \(.baseRefName) \(if $labeled != null and ($curated_sha | length) > 0 and ($head | startswith($curated_sha)) then "yes" else "no" end) \($verdict) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)")' 2>/dev/null)
+      | "open \($head) \(.number) \(if .isDraft then "draft" else "ready" end) \(.baseRefName) \(if ($curated_sha | length) == 0 then "none" elif $labeled != null and ($head | startswith($curated_sha)) then "yes" else "no" end) \($verdict) \(if .baseRef.target.file.type == "tree" then "workflows" else "none" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)")' 2>/dev/null)
     then
       for line in ${(f)pulls}
       do
@@ -136,8 +143,20 @@ devports_table() {
         pr_bases[$fields[2]]=$fields[5]
         pr_curated[$fields[2]]=$fields[6]
         pr_verdicts[$fields[2]]=$fields[7]
-        pr_checks[$fields[2]]=$fields[8]
+        pr_workflows[$fields[2]]=$fields[8]
+        pr_checks[$fields[2]]=$fields[9]
       done
+      if (( show_review && do_fetch )) && [[ -n $remote ]] && (( ${#pr_bases} ))
+      then
+        local base
+        local -a refspecs
+        for base in ${(u)pr_bases}
+        do
+          refspecs+=("+refs/heads/$base:refs/remotes/$remote/$base")
+        done
+        GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-ssh -o BatchMode=yes} \
+          git fetch --quiet --no-tags "$remote" $refspecs 2>/dev/null
+      fi
     else
       failed=1
     fi
@@ -148,6 +167,7 @@ devports_table() {
   local -a records
   local -A seen
   local pid cwd port root name sha subject record
+  local -i listed
   for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
   do
     cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
@@ -163,12 +183,16 @@ devports_table() {
     [[ -n $main_worktree && $root == "$main_worktree" ]] && name="main checkout"
     sha=$(git -C "$cwd" rev-parse HEAD 2>/dev/null)
     subject=$(git -C "$cwd" log -1 --format=%s 2>/dev/null)
+    listed=0
     for port in ${(f)"$(lsof -nP -a -p $pid -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {sub(/.*:/, "", $9); print $9}' | sort -un)"}
     do
+      # A server's own port is its pid's lowest. Vite's HMR and devtools
+      # sockets are extra ports above 9999 on the same pid, so skip those,
+      # but keep a server that only listens above 9999.
+      (( listed && port > 9999 )) && continue
+      listed=1
       [[ -n ${seen[$port]} ]] && continue
       seen[$port]=1
-      # Vite's HMR and devtools sockets sit on high ports; skip them.
-      (( port > 9999 )) && continue
       records+=("$port"$'\x1f'"$name"$'\x1f'"$sha"$'\x1f'"$subject"$'\x1f'"$cwd")
     done
   done
@@ -260,23 +284,28 @@ devports_table() {
     pr=${prs[$sha]:--}
     state=${pr_states[$sha]}
     checks=${pr_checks[$sha]}
-    # Who an open PR waits on: CI while a ready PR's checks are running
-    # or failing; else Agents until the latest /code-review line on its head
-    # approves; then You for a draft and Merge for a ready PR.
+    # Who an open PR waits on: Agents until the latest /code-review line
+    # on its head approves; then You for a draft. A ready, approved PR
+    # waits on CI while its checks run or fail, and is Merge once they
+    # pass. With no checks yet it's CI when the base branch has GitHub
+    # workflows (they haven't registered), else Merge.
     next=
     if (( show_review )) && [[ $pr == \#* ]]
     then
-      if [[ $state == ready && $checks == (running|fail) ]]
-      then
-        next=CI
-      elif [[ ${pr_verdicts[$sha]} != approved ]]
+      if [[ ${pr_verdicts[$sha]} != approved ]]
       then
         next=Agents
       elif [[ $state == draft ]]
       then
         next=You
-      else
+      elif [[ $checks == (running|fail) ]]
+      then
+        next=CI
+      elif [[ $checks == pass || ${pr_workflows[$sha]} != workflows ]]
+      then
         next=Merge
+      else
+        next=CI
       fi
     fi
 
@@ -343,10 +372,14 @@ devports_table() {
         rebased_col="${c[red]}$(printf '%-7s' No)${c[reset]}"
       fi
     fi
+    # Yes when labeled curated and the newest curate comment names the
+    # head; No when that comment is stale or the label is gone; "-" when
+    # it was never curated.
     curated_col=$(printf '%-7s' "")
     case ${pr_curated[$sha]} in
       yes) curated_col="${c[green]}$(printf '%-7s' Yes)${c[reset]}" ;;
       no) curated_col="${c[red]}$(printf '%-7s' No)${c[reset]}" ;;
+      none) curated_col="${c[dim]}$(printf '%-7s' -)${c[reset]}" ;;
     esac
     next_col=$(printf '%-6s' "$next")
     case $next in
@@ -465,11 +498,16 @@ devports_list() {
     return 0
   fi
 
-  # --watch redraws every interval until Ctrl-C, which only sets a flag
-  # (and stops the sleep or lookup), so the cursor always comes back. A
-  # failed lookup keeps the last good table and says so.
+  # --watch redraws every interval until Ctrl-C or SIGTERM, which only
+  # sets a flag (and stops the sleep or lookup), so the cursor always
+  # comes back. The sleep runs in the background so a signal ends the
+  # wait at once. Base branches are fetched on the first tick and then
+  # about every 5 minutes. A failed lookup keeps the last good table and
+  # says so.
   local last_table updated note dim reset
-  local -i stop=0
+  local -i stop=0 tick=0 do_fetch sleeper
+  local -i fetch_every=$(( (300 + interval - 1) / interval ))
+  setopt no_monitor no_notify
   (( use_color )) && dim=$'\e[2m' reset=$'\e[0m'
   trap 'stop=1' INT TERM
   print -n $'\e[?25l'
@@ -478,7 +516,10 @@ devports_list() {
     do
       cols=${COLUMNS:-$(tput cols 2>/dev/null)}
       (( cols > 0 )) || cols=80
-      if table=$(devports_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" "$remote" 2>/dev/null)
+      # Counted out here, since the table is built in a subshell.
+      do_fetch=$(( tick % fetch_every == 0 ))
+      (( tick++ ))
+      if table=$(devports_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" "$remote" $do_fetch 2>/dev/null)
       then
         last_table=$table
         updated=$(date +%H:%M:%S)
@@ -491,9 +532,15 @@ devports_list() {
       (( clear )) && print -n $'\e[H\e[2J'
       print -r -- "$last_table"
       print -r -- "${dim}Updated $updated, every ${interval}s$note$reset"
-      (( stop )) || sleep $interval
+      (( stop )) && break
+      sleep $interval &
+      sleeper=$!
+      wait $sleeper
+      kill $sleeper 2>/dev/null
+      sleeper=0
     done
   } always {
+    (( sleeper )) && kill $sleeper 2>/dev/null
     print -n $'\e[?25h'
   }
   return 0
