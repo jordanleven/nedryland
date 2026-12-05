@@ -18,7 +18,10 @@
 #   - is locked (agents lock the worktree they're working in)
 #   - is missing on disk (reported; ask the user before running
 #     `git worktree prune`, which acts on every worktree)
-#   - has a process running in it (dev server, test run, agent shell)
+#   - has a process running in it (dev server, test run, agent shell).
+#     For a pr-<n>-* worktree whose PR isn't open any more (e.g. a review
+#     server left running for the user), the reason says so: once the
+#     housekeeper stops that process, the worktree can be removed
 #   - is on an open PR's head or behind it (its HEAD is an ancestor of
 #     an open PR's head, e.g. the implementer's worktree after another
 #     agent pushed on top), or is named pr-<n>-* for an open PR <n>.
@@ -177,6 +180,19 @@ open_pr_reason() {
   return 1
 }
 
+# Prints <n> for a worktree named pr-<n>-* when PR <n> isn't open.
+closed_pr_number() {
+  local name=${1##*/} n number rest
+  n=${name#pr-}
+  n=${n%%-*}
+  case "$name" in pr-*-*) ;; *) return 1 ;; esac
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  while read -r number rest; do
+    [ "$number" != "$n" ] || return 1
+  done <<<"$open_prs"
+  echo "$n"
+}
+
 # Fail closed: if rev-list fails, the commits don't count as merged.
 merged_contains() {
   local out
@@ -278,7 +294,11 @@ check() {
   elif [ "$locked" = 1 ] || is_locked "$path"; then
     echo "locked"
   elif has_process "$path"; then
-    echo "process running"
+    if reason=$(closed_pr_number "$path"); then
+      echo "process; #$reason not open"
+    else
+      echo "process running"
+    fi
   elif reason=$(open_pr_reason "$path" "$head"); then
     echo "$reason"
   elif [ -n "$head" ] && ! unpushed=$(git -C "$path" rev-list -n 1 "$head" --not "${pushed_refs[@]}" 2>/dev/null); then
