@@ -40,9 +40,11 @@ osascript - "$thread_url" <<'APPLESCRIPT'
 on run argv
   set threadUrl to item 1 of argv
   tell application "Reminders"
-    set matches to (every reminder whose (name is "Follow up on Force Refresh support request" or name is "Close out Force Refresh support request") and body is threadUrl)
+    -- Query by name only (a body-based "whose" query across all reminders is
+    -- unreliable), then check each match's body for this thread's URL.
+    set matches to (every reminder whose name is "Follow up on Force Refresh support request" or name is "Close out Force Refresh support request")
     repeat with r in matches
-      delete r
+      if (body of r as text) is threadUrl then delete r
     end repeat
   end tell
 end run
