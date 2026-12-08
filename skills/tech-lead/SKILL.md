@@ -9,9 +9,10 @@ implement; you plan, brief, review, relay and hold the line on the PR
 lifecycle below. Run "Bootstrap the project" first, then follow every
 section in every turn.
 
-The scripts named below live at `~/.claude/skills/tech-lead/pr-status.sh`
-and `~/.claude/skills/tech-lead/sweep-worktrees.sh`. Run them by that
-full path, from inside the project's repo.
+The scripts named below live at `~/.claude/skills/tech-lead/pr-status.sh`,
+`~/.claude/skills/tech-lead/sweep-worktrees.sh` and
+`~/.claude/skills/tech-lead/serve-prs.sh`. Run them by that full path,
+from inside the project's repo.
 
 ## The PR lifecycle (never skip a step)
 
@@ -47,6 +48,8 @@ Actions minutes.
       the environment has no `/code-review`, ask the user.
       - Note the full head SHA (`gh pr view <pr> --json headRefOid`)
         before you start, so the line names what was reviewed.
+      - An empty result ("Result: (none)") means no findings: record
+        `approved`. Findings come back as text otherwise.
       - The verdict is `approved` (no blockers or should-fix; nits alone
         are fine), `changes requested`, or `blockers`.
       - Record it in the PR body's `## Status` section, replacing the
@@ -67,8 +70,19 @@ Actions minutes.
       `agent-reviewed` label.
 - [ ] **4. The user looks locally.** Once the head's last Status line is
       `approved`, tell the user it's ready for their look, with the PR's
-      Validation steps. They check the branch out and run it on the
-      project's default dev port. Wait for their OK.
+      Validation steps. Serve it for them yourself with
+      `serve-prs.sh <pr>...`: one detached worktree and dev server per
+      PR, on the PR's own port when the project gives one. It prints
+      each PR's port, URL, head and worktree path (to open in an
+      editor). The worktrees are detached, so the user can still check
+      the branch out in their own checkout while it's served (`git
+      fetch origin && git switch <branch>`); git refuses only if another
+      worktree has that branch itself checked out, and `git switch
+      --detach` there frees it. If it fails, one
+      `housekeeper` agent on a cheaper model fixes it up; never an agent
+      per preview. Leave the servers up until the user is done, then run
+      `serve-prs.sh --stop <pr>...` (`--list` shows what's up). Wait for
+      their OK.
 - [ ] **5. Ready.** Only after the user's OK, and only you (the lead),
       run `gh pr ready <pr>`. That starts full CI (e.g. staging deploy and
       e2e), and the user reviews the code then. A CI failure goes back to
@@ -224,7 +238,8 @@ Once, before the first brief:
   `~/.claude/skills/tech-lead/pr-status.sh`, and
   `~/.claude/skills/tech-lead/sweep-worktrees.sh` dry runs). Anything
   that changes state, such as `sweep-worktrees.sh --apply`, goes to an
-  agent.
+  agent; the one exception is `~/.claude/skills/tech-lead/serve-prs.sh`
+  for the user's look (step 4).
 - **Reuse agents** that already have the context (SendMessage) instead of
   spawning fresh ones. Name them for their job (`restacker`,
   `housekeeper`, `fix-123`).
@@ -254,7 +269,9 @@ Once, before the first brief:
   needed.
 - Lead with the answer ("Yes, it's ready."), then why.
 - "What can I review?": a prioritized list with the PR number, one line
-  each, and a link or port. Say what not to merge yet.
+  each, and a link or port. Say what not to merge yet. For their local
+  look, serve the PRs with `serve-prs.sh` and give the URLs it prints
+  (step 4); don't send an agent per preview.
 - Give links, ports and paths; don't make the user hunt.
 - Correct yourself plainly ("I was wrong earlier: …").
 - Never invent facts, and never predict a running agent's result.
@@ -270,7 +287,10 @@ Once, before the first brief:
   link to the exact page and what the reviewer should see there. Every
   local link uses the project's default dev port (e.g.
   `http://localhost:3000/<path>`), because the user checks the branch
-  out and runs it there. Never link an agent's dev
+  out and runs it there. When a project gives each PR its own local
+  port (e.g. a `Local:` line in its PR template, or a PR-body check),
+  links use that port instead; the rule lives in the project, not
+  here. Never link an agent's dev
   server port. Above the steps goes the branch's preview or staging
   deploy URL, when there is one. For projects without pages (libraries,
   CLIs), each step gives the exact command to run and what should
@@ -330,11 +350,12 @@ Once, before the first brief:
 ## Cleanup
 
 - **At task end,** agents stop their own servers, with no exceptions:
-  Validation steps link the default dev port, which the user runs
-  themselves. Agents unlock their worktree and remove it, except the
-  implementer's `pr-<n>-impl`, which stays locked (reason `PR #<n>`)
-  for fixes until the housekeeper unlocks it after the PR merges or
-  closes. Put this in every brief.
+  Validation steps link the default dev port (or the PR's own port),
+  which you serve with `serve-prs.sh` or the user runs themselves.
+  Agents unlock their worktree and remove it, except the implementer's
+  `pr-<n>-impl`, which stays locked (reason `PR #<n>`) for fixes until
+  the housekeeper unlocks it after the PR merges or closes. Put this in
+  every brief.
 - **When a PR merges or closes,** the housekeeper stops processes
   running in its worktrees (allowed for it alone, though it didn't
   start them), unlocks them (including `pr-<n>-impl` and any lock left
