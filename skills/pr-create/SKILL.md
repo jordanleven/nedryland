@@ -60,7 +60,8 @@ Open a pull request for the current branch.
 - **Required sections get real content.** If a section asks for a test plan, write one based on what actually changed. If it asks for context, provide it from the commits.
 - **Keep it short:** aim for about 250 words for a typical PR. The reviewer has the diff, so don't narrate it: no lists of files or classes, and no test counts that CI or coverage bots already post. Required template sections, Validation steps, and content a calling skill asks for (such as a list of dependency updates) come first; trim everything else to fit.
 - **Validation steps** are 3–5 numbered, imperative steps for the reviewer (fewer for a trivial change). Each gives the full link to the exact page and what they should see there.
-  - Local links always use the project's default dev server port (e.g. `http://localhost:3000/<path>`): the user checks the branch out and runs it there. Never link an agent's dev server port.
+  - Local links use the project's default dev server port (e.g. `http://localhost:3000/<path>`): the user checks the branch out and runs it there. Never link an agent's dev server port.
+  - If a calling skill or the user gives the port the reviewer will use (e.g. a project's per-PR port), use that port instead.
   - If the branch has a preview or staging deploy, list its URL above the steps.
   - For projects without pages (libraries, CLIs, config), each step gives the exact command or action to try and what should happen.
 

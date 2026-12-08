@@ -81,7 +81,13 @@ devports_table() {
   # contains the commit, e.g. a PR stacked on top). Open PRs win over
   # merged ones, and carry draft/ready, their base branch (for a stacked
   # PR, the PR below it) and a one-word check summary: fail beats running
-  # beats pass; no checks at all leaves it blank. On a terminal, CURATED
+  # beats pass; no checks at all leaves it blank. Each check counts by its
+  # latest run on the head (per workflow and name, or per status context),
+  # since the rollup keeps superseded runs too. SKIPPED and NEUTRAL runs
+  # decide only when the check has no other run, and a latest run that
+  # was cancelled (job timeouts included) counts as running within 5
+  # minutes of completing, and as fail after, unless a newer skipped or
+  # neutral run superseded it. On a terminal, CURATED
   # needs the curated label and the viewer's newest curate-commits
   # comment naming the head (no such comment leaves it blank, since not
   # every repo curates), and NEXT reads the body's latest /code-review
@@ -112,19 +118,39 @@ devports_table() {
               labels(first: 20) { nodes { name } }
               comments(last: 100) { nodes { author { login } body } }
               commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
-                nodes { __typename ... on CheckRun { status conclusion } ... on StatusContext { state } }
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
+                  ... on StatusContext { context state createdAt }
+                }
               } } } } }
             }
           }
         }
       }' --jq '
+      def ts: if . == null or . == "" or startswith("0001-") then null else . end;
       .data.viewer.login as $me
       | (.data.repository.merged.nodes[] | "merged \(.headRefOid) \(.number)"),
       (.data.repository.open.nodes[] | .headRefOid as $head
-      | [.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]? | if .__typename == "StatusContext"
-        then (if .state == "SUCCESS" then "pass" elif (.state == "PENDING" or .state == "EXPECTED") then "running" else "fail" end)
-        else (if .status != "COMPLETED" then "running" elif (.conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED") then "pass" else "fail" end)
-        end] as $c
+      | ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
+          | {k: (if .__typename == "StatusContext" then "s:\(.context)"
+                 else "c:\(.checkSuite.workflowRun.workflow.name // "")\u001f\(.name)" end),
+             t: ((if .__typename == "StatusContext" then (.createdAt | ts) // (.startedAt | ts)
+                  else (.startedAt | ts) // (.completedAt | ts) end) // "9999"),
+             v: (if .__typename == "StatusContext" then .state
+                 elif .status != "COMPLETED" then "PENDING"
+                 else (.conclusion // "") end),
+             r: ((.completedAt | ts) as $t | $t != null and (now - ($t | fromdateiso8601)) < 300)}]
+        | group_by(.k)
+        | map(max_by(.t) as $newest
+              | (map(select(.v | IN("SKIPPED","NEUTRAL") | not)) | if length > 0 then max_by(.t) else null end) as $real
+              | if $real == null then $newest
+                elif $real.v == "CANCELLED" and ($newest.v | IN("SKIPPED","NEUTRAL")) and $newest.t > $real.t then $newest
+                else $real end
+              | if .v == "CANCELLED" then (if .r then "PENDING" else "FAILURE" end) else .v end
+              | if IN("SUCCESS","NEUTRAL","SKIPPED") then "pass"
+                elif IN("PENDING","EXPECTED","") then "running"
+                else "fail" end)) as $c
       | ([.comments.nodes[] | select(.author.login == $me and ((.body | split("\n")[0] | rtrimstr("\r")) == "<!-- curate-commits -->"))] | last | .body // ""
          | [capture("Curated for main at (?<sha>[0-9a-f]{7,40})\\.").sha] | first // "") as $curated_sha
       | ([.labels.nodes[].name] | index("curated")) as $labeled
@@ -302,10 +328,15 @@ devports_table() {
     state=${pr_states[$sha]}
     checks=${pr_checks[$sha]}
     # Who an open PR waits on: Agents until the latest /code-review line
-    # on its head approves; then You for a draft. A ready, approved PR
-    # waits on CI while its checks run or fail, and is Merge once they
-    # pass. With no checks yet it's CI when the base branch has GitHub
-    # workflows (they haven't registered), else Merge.
+    # on its head approves. An approved draft waits on You (the user's
+    # local look and OK, after which the lead marks it ready just before
+    # the merge) when it's curated on its head or has no curate mark at
+    # all (not every repo curates), and on Agents when its curation is
+    # stale. A ready, approved PR waits on CI while its checks run or
+    # fail, and once they pass on You (the merge), or on Agents if its
+    # curation is stale. With no checks yet it's CI when the base branch
+    # has GitHub workflows (they haven't registered), else as if they
+    # passed. The same rule as tech-lead's pr-status.sh.
     next=
     if (( show_review )) && [[ $pr == \#* ]]
     then
@@ -315,12 +346,14 @@ devports_table() {
       elif [[ $state == draft ]]
       then
         next=You
+        [[ ${pr_curated[$sha]} == no ]] && next=Agents
       elif [[ $checks == (running|fail) ]]
       then
         next=CI
       elif [[ $checks == pass || ${pr_workflows[$sha]} != workflows ]]
       then
-        next=Merge
+        next=You
+        [[ ${pr_curated[$sha]} == no ]] && next=Agents
       else
         next=CI
       fi
@@ -401,7 +434,6 @@ devports_table() {
     next_col=$(printf '%-6s' "$next")
     case $next in
       You) next_col="${c[bold]}${c[cyan]}$next_col${c[reset]}" ;;
-      Merge) next_col="${c[green]}$next_col${c[reset]}" ;;
       CI) [[ $checks == fail ]] && next_col="${c[red]}$next_col${c[reset]}" || next_col="${c[yellow]}$next_col${c[reset]}" ;;
     esac
     row+=" $pr_col $state_col $checks_col"

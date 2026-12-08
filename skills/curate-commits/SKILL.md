@@ -282,6 +282,8 @@ If any GitHub call fails after the push (auth, network, rate limits), the script
 
 `--mark-only` checks gh auth, then marks the current head, but only if HEAD is exactly the tip of the remote branch, as `git ls-remote` reports it. Otherwise it stops without marking anything. If the push used `--branch <name>`, pass it here too.
 
+`--mark-only` also marks a branch that already meets Mode 2 without a rewrite: exactly one commit ahead of its base, 0 commits behind it after a fresh fetch (`git rev-list --count HEAD..origin/<base>` is 0), and a message that meets step 4. Then run `mark-curated.sh --branch <name> --mark-only` from a checkout at the pushed tip. Nothing is pushed, so it needs no push approval.
+
 ### Rules
 
 - **Use the user's own `gh` auth.** Never set `GH_TOKEN` or `GITHUB_TOKEN` or use any other token. The Action only trusts marker comments from the `jordanleven` account.
