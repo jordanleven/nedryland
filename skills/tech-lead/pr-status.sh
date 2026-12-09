@@ -18,12 +18,25 @@
 # NEXT says who the PR is waiting on:
 #   Agents  no approval on the head, or the last line on it is
 #           `changes requested` or `blockers` (draft or ready)
-#   You     draft and approved: ready for the user's local look
-#   Merge   ready and approved, and checks passing, or no checks
-#           registered and no .github/workflows on the base branch;
-#           curation is checked separately
+#   Lead    draft and approved, and its stack holds the ready slot, or
+#           the slot is free and it heads the queue: the lead rebases,
+#           curates and marks it ready
+#   Queue   draft and approved, waiting for the slot (or for the rest of
+#           its stack to be approved)
 #   CI      ready and approved, checks running or failing, or none
 #           registered yet on a base branch that has .github/workflows
+#   You     ready and approved, and checks passing, or no checks
+#           registered and no .github/workflows on the base branch: the
+#           user's look, code review and merge; curation is checked
+#           separately
+#
+# Only one PR per repo holds the ready slot at a time. A stack (PRs whose
+# base is another open PR's head branch) counts as one. A stack holds the
+# slot when any PR in it is ready or has the `ready-slot` label, which the
+# lead adds when a PR takes the slot, before curating it as a draft. With
+# the slot free, the queue head is the stack with the lowest PR number
+# whose PRs are all approved drafts. More than one holder is flagged at
+# the end.
 #
 # The `agent-reviewed` label is only a visible, filterable copy of the
 # Status line, which stays the source of truth. A PR is flagged when they
@@ -63,9 +76,15 @@ base_has_workflows() {
 sep=$'\x1f'
 printf '%-6s %-6s %-8s %-8s %-7s %s\n' PR STATE CHECKS REVIEWS NEXT TITLE
 # shellcheck disable=SC2016 # $head and $s are jq variables
-gh pr list --state open --limit 1000 \
-  --json number,title,isDraft,headRefOid,baseRefName,statusCheckRollup,body,labels \
-  --jq '.[] | (.headRefOid | ascii_downcase) as $head | [
+rows=$(gh pr list --state open --limit 1000 \
+  --json number,title,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup,body,labels \
+  --jq '
+    # A PR'"'"'s stack is named by its bottom PR: follow bases that are
+    # another open PR'"'"'s head branch.
+    def root($by; $heads; $n; $d):
+      ($heads[$by[$n | tostring].base]) as $up
+      | if $up != null and $up != $n and $d < 50 then root($by; $heads; $up; $d + 1) else $n end;
+    [.[] | (.headRefOid | ascii_downcase) as $head | [
       (.number | tostring),
       (if .isDraft then "draft" else "ready" end),
       ([.statusCheckRollup[]? | (.conclusion // .state // "")] as $s
@@ -99,18 +118,38 @@ gh pr list --state open --limit 1000 \
           ([.[] | select(.v == "unparsed")] | length | tostring)),
       (if ([.labels[]?.name] | index("agent-reviewed")) != null then "1" else "0" end),
       .baseRefName,
-      .title
-    ] | join("\u001f")' |
-  sort -n |
-  while IFS="$sep" read -r number state checks verdict unparsed labeled base title; do
-    if [ "$verdict" != "approved" ]; then
-      next="Agents"
-    elif [ "$state" = "draft" ]; then
-      next="You"
+      .title,
+      .headRefName,
+      (if ([.labels[]?.name] | index("ready-slot")) != null then "1" else "0" end)
+    ]]
+    | map({n: (.[0] | tonumber), state: .[1], checks: .[2], v: .[3], unparsed: .[4],
+           labeled: .[5], base: .[6], title: .[7], ref: .[8], slot: .[9]})
+    | (map({key: .ref, value: .n}) | from_entries) as $heads
+    | (map({key: (.n | tostring), value: .}) | from_entries) as $by
+    | map(. + {u: root($by; $heads; .n; 0)})
+    | group_by(.u)
+    | map({first: (map(.n) | min), prs: .,
+           holds: (map(.state == "ready" or .slot == "1") | any),
+           promotable: (map(.v == "approved" and .state == "draft") | all)}) as $units
+    | ($units | map(select(.holds)) | length) as $holders
+    | (if $holders == 0 then ($units | map(select(.promotable)) | map(.first) | min) else null end) as $qhead
+    | $units[] | .holds as $h | .first as $f | .prs[]
+    | (if .v != "approved" then "Agents"
+       elif .state == "ready" then "READY"
+       elif $h or $f == $qhead then "Lead"
+       else "Queue" end) as $next
+    | [(.n | tostring), .state, .checks, .v, .unparsed, .labeled, .base, $next,
+       ($holders | tostring), .title] | join("\u001f")' |
+  sort -n)
+
+[ -n "$rows" ] &&
+  while IFS="$sep" read -r number state checks verdict unparsed labeled base next _ title; do
+    if [ "$next" != "READY" ]; then
+      :
     elif [ "$checks" = "pass" ]; then
-      next="Merge"
+      next="You"
     elif [ "$checks" = "-" ] && ! base_has_workflows "$base"; then
-      next="Merge"
+      next="You"
     else
       next="CI"
     fi
@@ -127,4 +166,9 @@ gh pr list --state open --limit 1000 \
       flag="$flag  <- approved, but no agent-reviewed label"
     fi
     printf '%-6s %-6s %-8s %-8s %-7s %s%s\n' "#$number" "$state" "$checks" "$reviews" "$next" "$title" "$flag"
-  done
+  done <<<"$rows"
+
+holders=$(printf '%s\n' "$rows" | head -n 1 | cut -d "$sep" -f 9)
+if [ "${holders:-0}" -gt 1 ]; then
+  echo "<- $holders PRs or stacks hold the ready slot (ready or ready-slot label); one per repo"
+fi
