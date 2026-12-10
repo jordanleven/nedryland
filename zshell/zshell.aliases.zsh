@@ -9,6 +9,7 @@ nedryland_zshell_directory=${${(%):-%x}:A:h}
 . "$nedryland_zshell_directory/zshell.temp-directory.zsh"
 . "$nedryland_zshell_directory/zshell.force-refresh.zsh"
 . "$nedryland_zshell_directory/zshell.previews.zsh"
+. "$nedryland_zshell_directory/zshell.gh-usage.zsh"
 
 alias nedryland_loaded="nedryland_loaded_show"
 alias tempdir="nedryland_create_temp_directory"
