@@ -1,9 +1,14 @@
 #!/bin/zsh
 
-. "$(dirname "$0")/zshell.nedryland.zsh"
-. "$(dirname "$0")/zshell.temp-directory.zsh"
-. "$(dirname "$0")/zshell.force-refresh.zsh"
-. "$(dirname "$0")/zshell.previews.zsh"
+# This file's own directory. %x names the file being sourced even
+# where $0 doesn't (no_function_argzero, posix_argzero), and :A
+# resolves a relative path or a symlinked checkout.
+nedryland_zshell_directory=${${(%):-%x}:A:h}
+
+. "$nedryland_zshell_directory/zshell.nedryland.zsh"
+. "$nedryland_zshell_directory/zshell.temp-directory.zsh"
+. "$nedryland_zshell_directory/zshell.force-refresh.zsh"
+. "$nedryland_zshell_directory/zshell.previews.zsh"
 
 alias nedryland_loaded="nedryland_loaded_show"
 alias tempdir="nedryland_create_temp_directory"
