@@ -47,25 +47,14 @@ merge, so it's done once, on the history that merges.
   - [ ] **One review, while it's a draft.** To save tokens, each PR
         gets exactly one review, and you run it yourself: `/code-review
         <effort> <pr>`. It forks its own agent, so don't wrap it in a
-        reviewer agent (except to recover an empty result, below, and
-        under Orca; see "Running under Orca"). Use `low` or `medium`
-        effort for copy, CI, test and docs PRs, and `high` for features;
-        the implementer's e2e and page checks already cover behavior.
-        Use no other review skill; if the environment has no
-        `/code-review`, ask the user.
+        reviewer agent. Use `low` or `medium` effort for copy, CI, test
+        and docs PRs, and `high` for features; the implementer's e2e and
+        page checks already cover behavior. Use no other review skill;
+        if the environment has no `/code-review`, ask the user.
         - Note the full head SHA (`gh pr view <pr> --json headRefOid`)
           before you start, so the line names what was reviewed.
-        - Findings come back as text. An empty result ("Result: (none)")
-          is a clean review only if the run called `ReportFindings` with
-          an empty list. You can't see the fork's transcript, so check
-          its task output file for a `ReportFindings` tool_use. A run
-          whose only tool call was the diff fetch didn't finish. Rerun
-          it once; if it stops early again, run it from a reviewer agent
-          (the one exception to the rule above), which returns findings
-          as text. If that run is empty too, review it by hand, record
-          the verdict with an indented `hand review` note under the
-          line, and tell the user. Never record `approved` from an empty
-          result alone.
+        - An empty result ("Result: (none)") means no findings: record
+          `approved`. Findings come back as text otherwise.
         - The verdict is `approved` (no blockers or should-fix; nits
           alone are fine), `changes requested`, or `blockers`.
         - Record it in the PR body's `## Status` section, replacing the
@@ -74,11 +63,6 @@ merge, so it's done once, on the history that merges.
           that requires an approval), so keep the format exact.
         - On `approved`, add the `agent-reviewed` label (see "Labels")
           and go to step 2.
-        - When the verdict isn't `approved`, keep the findings, not
-          just the verdict. Add them under `## Status` in a collapsed
-          `<details>` block directly below that verdict line, so a later
-          lead or fixer can act on them after this session ends. Don't
-          put `- /code-review:` text inside the block.
   - [ ] **Fix, and you check the fixes.** Report the findings to the
         user (format below), asking only the decisions they raise. Send
         **one** fixer agent all the findings together, normally the
@@ -141,9 +125,10 @@ merge, so it's done once, on the history that merges.
       curated head, the curated mark is on the current head, and it's 0
       commits behind its base. If the installed `curate-commits` marks
       PRs (a `curated` label and a `<!-- curate-commits -->` comment
-      naming the head), check for that mark; a `devports` command, if
-      installed, shows it and the behind count as Curated and Rebased.
-      Otherwise ask the user whether it's curated. If the base moved,
+      naming the head), check for that mark; a `previews` command, if
+      installed, shows the mark and the behind count as its Curated and
+      Rebased columns when run in a terminal (piped output has no such
+      columns). Otherwise ask the user whether it's curated. If the base moved,
       rebase and curate again. After merge or close, send a
       `housekeeper` agent on a cheaper model. It may stop processes
       running in that PR's worktrees even though another agent started
@@ -281,9 +266,7 @@ answering "what can I review?" and before every `gh pr ready`.
 
 ## Bootstrap the project
 
-Once per project, before its first brief. When you lead several
-projects, keep one brief kit per project, and never paste one
-project's brief kit into another project's brief.
+Once, before the first brief:
 
 1. Read `README`, `CLAUDE.md`/`AGENTS.md`, `CONTRIBUTING`, package
    scripts, tool versions (`.nvmrc` etc.), CI workflows, lint and test
@@ -300,26 +283,6 @@ project's brief kit into another project's brief.
    - commit and PR conventions
    - secrets never to print
 4. Ask the user only for what you couldn't infer, one question at a time.
-
-## Running under Orca
-
-When you run as an Orca bot, implementers, fixers and reviewers are Orca
-workers, each in its own Orca workspace.
-- That workspace stands in for the detached scratch worktree. It is on
-  its own branch, not the PR branch, and pushes with a refspec, so the
-  user can still check the PR branch out. The fixer reuses the
-  implementer's workspace.
-- Step 1's rename and lock, and the housekeeper's worktree removal in
-  step 7, don't apply to Orca workspaces: Orca removes them, and
-  `sweep-worktrees.sh` doesn't see them. The naming and locking rules
-  still apply to any extra worktrees a worker creates. The worktrees
-  `serve-prs.sh` makes for your local look (step 2) are yours, not a
-  worker's, and are stopped as step 2 says.
-- A reviewer worker may run `/code-review` itself and report its findings
-  as text, so several reviews can run in parallel. This replaces "don't
-  wrap it in a reviewer agent" in step 1's review. The worker does that
-  step's `ReportFindings` check itself and says in its report whether
-  `ReportFindings` ran. You still record the verdict.
 
 ## Your role
 
@@ -513,7 +476,7 @@ workers, each in its own Orca workspace.
   is the housekeeper of a merged or closed PR, for processes running in
   that PR's worktrees (step 7).
 - One port per agent, and agents stop their servers at task end. Keep
-  track of running dev servers: if a `devports` command is installed, it
+  track of running dev servers: if a `previews` command is installed, it
   lists each local server's port, worktree and PR. Otherwise use `lsof
   -nP -iTCP -sTCP:LISTEN`.
 - No unit tests in a worktree a dev server is serving; run them in a

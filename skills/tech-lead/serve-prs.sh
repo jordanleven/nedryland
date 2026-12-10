@@ -7,6 +7,8 @@
 #   serve-prs.sh --stop <pr>...    stop those servers and remove their worktrees
 #   serve-prs.sh --stop --all      the same for every PR this script serves
 #   serve-prs.sh --list            what this script is serving
+#   serve-prs.sh --port <pr>[:<local-port>|:-]...
+#                                  the port each PR would be served on
 #   serve-prs.sh --help            this text
 #
 # To check a served PR's branch out yourself while it's served, run
@@ -33,6 +35,13 @@
 # Never 3000 (the user's own dev server), never outside 1025-65535, and
 # never a port something is already listening on: a busy port is
 # reported, never taken over.
+#
+# --port serves nothing: for each PR, as if it were served alone, it
+# prints "<pr> TAB <port> TAB <status>", where status is free, running
+# (this script already serves it; its port), port busy, PORT_RULE failed
+# (port -) or "refused: bad port". `<pr>:<local-port>` gives the port
+# from the PR body's `Local:` line and `<pr>:-` says it has none, so the
+# body isn't fetched; `previews` uses this so its ports match.
 #
 # Command, first match wins:
 #   1. the PR body's `Local:` line, after "via `...`". Its `git ...`,
@@ -62,7 +71,7 @@
 # process it didn't start or force-removes a worktree with local changes.
 set -euo pipefail
 
-usage="usage: serve-prs.sh <pr>... | --stop <pr>... | --stop --all | --list"
+usage="usage: serve-prs.sh <pr>... | --stop <pr>... | --stop --all | --list | --port <pr>[:<local-port>|:-]..."
 mode=serve
 all=0
 prs=()
@@ -70,18 +79,23 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --stop) mode=stop ;;
     --list) mode=list ;;
+    --port) mode=port ;;
     --all) all=1 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     [0-9]*)
-      case "$1" in *[!0-9]*) echo "$usage" >&2; exit 1 ;; esac
+      case "$1" in *[!0-9]*:*|*:*:*|*:|*:*[!0-9-]*|*:-?*) echo "$usage" >&2; exit 1 ;; esac
       prs+=("$1")
       ;;
     *) echo "$usage" >&2; exit 1 ;;
   esac
   shift
 done
+# Only --port takes <pr>:<local-port>.
+if [ "$mode" != port ] && [ ${#prs[@]} -gt 0 ]; then
+  case " ${prs[*]} " in *:*) echo "$usage" >&2; exit 1 ;; esac
+fi
 case "$mode" in
-  serve) [ "$all" -eq 0 ] && [ ${#prs[@]} -gt 0 ] || { echo "$usage" >&2; exit 1; } ;;
+  serve|port) [ "$all" -eq 0 ] && [ ${#prs[@]} -gt 0 ] || { echo "$usage" >&2; exit 1; } ;;
   stop)
     if [ "$all" -eq 1 ]; then [ ${#prs[@]} -eq 0 ] || { echo "$usage" >&2; exit 1; }
     else [ ${#prs[@]} -gt 0 ] || { echo "$usage" >&2; exit 1; }
@@ -190,7 +204,7 @@ list() {
     line "$n" "${port:--}" "${url:--}" "${head:--}" "$status" "$wt"
   done <<<"$(our_worktrees)"
   [ "$any" -eq 1 ] || echo "Nothing served from $root."
-  echo "Other dev servers: devports, if installed, or lsof -nP -iTCP -sTCP:LISTEN."
+  echo "Other dev servers: previews, if installed, or lsof -nP -iTCP -sTCP:LISTEN."
 }
 
 stop_one() {
@@ -298,6 +312,46 @@ next_free_port() {
   printf '%s' "$p"
 }
 
+# The port PR n would be served on, given its Local: port (empty for
+# none): that port, else PORT_RULE, else the next free port from 3001.
+# Sets picked to it (empty when PORT_RULE fails), and fails with why set
+# when serve_one would refuse it. A busy port is checked by the caller.
+picked=""
+why=""
+pick_port() {
+  picked=$2
+  why=""
+  if [ -z "$picked" ] && [ -n "$port_rule" ]; then
+    picked=$(rule_port "$1") || { picked=""; why="PORT_RULE failed"; return 1; }
+  fi
+  [ -n "$picked" ] || picked=$(next_free_port)
+  valid_port "$picked" || { why="refused: bad port"; return 1; }
+}
+
+# --port for one "<pr>[:<local-port>|:-]" argument.
+port_one() {
+  local n=${1%%:*} local_port="" body wt pid
+  case "$1" in
+    *:*) local_port=${1#*:}; [ "$local_port" != - ] || local_port="" ;;
+    *)
+      if ! body=$(gh pr view "$n" --json body --jq '.body // ""' 2>/dev/null); then
+        printf '%s\t-\tgh error\n' "$n"; return 1
+      fi
+      IFS=$'\x1f' read -r local_port _ _ <<<"$(parse_local "$body")" || true
+      ;;
+  esac
+  wt=$root/pr-$n-serve
+  if [ -d "$wt" ] && pid=$(our_pid "$wt"); then
+    printf '%s\t%s\trunning\n' "$n" "$(read_state "$wt" port)"
+  elif ! pick_port "$n" "$local_port"; then
+    printf '%s\t%s\t%s\n' "$n" "${picked:--}" "$why"
+  elif [ -n "$(listeners "$picked")" ]; then
+    printf '%s\t%s\tport busy\n' "$n" "$picked"
+  else
+    printf '%s\t%s\tfree\n' "$n" "$picked"
+  fi
+}
+
 serve_one() {
   local n=$1 info head branch body port url raw_cmd cmd script pm wt pid status out_head lock_dirty \
     node_bin path_env sd log code started up lock_err busy_pid busy_cwd origin
@@ -328,15 +382,12 @@ serve_one() {
     return 0
   fi
 
-  if [ -z "${port:-}" ] && [ -n "$port_rule" ]; then
-    port=$(rule_port "$n") || { line "$n" - - "$head" "PORT_RULE failed" "-"; return 1; }
-  fi
-  [ -n "${port:-}" ] || port=$(next_free_port)
-  if ! valid_port "$port"; then
-    line "$n" "$port" - "$head" "refused: bad port" "-"
-    echo "  Ports must be 1025-65535 and not 3000." >&2
+  if ! pick_port "$n" "${port:-}"; then
+    line "$n" "${picked:--}" - "$head" "$why" "-"
+    [ -z "$picked" ] || echo "  Ports must be 1025-65535 and not 3000." >&2
     return 1
   fi
+  port=$picked
   url=${url:-http://localhost:$port/}
   # A body URL on another host or port still serves here.
   url=$(printf '%s' "$url" | sed -E "s#^https?://[^/]+#http://localhost:$port#")
@@ -475,6 +526,9 @@ case "$mode" in
       [ ${#prs[@]} -gt 0 ] || { echo "Nothing served from $root."; exit 0; }
     fi
     for n in "${prs[@]}"; do stop_one "$n" || rc=1; done
+    ;;
+  port)
+    for n in "${prs[@]}"; do port_one "$n" || rc=1; done
     ;;
   serve)
     header

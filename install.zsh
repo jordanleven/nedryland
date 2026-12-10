@@ -369,52 +369,6 @@ install_ghostty_theme() {
   fi
 }
 
-finicky_app_is_installed() {
-  [ -d "/Applications/Finicky.app" ] || [ -d "$HOME/Applications/Finicky.app" ]
-}
-
-install_finicky_app() {
-  if ! finicky_app_is_installed
-  then
-    brew install --cask finicky
-  fi
-}
-
-install_finicky_config() {
-  finicky_config_source="$install_current_directory/finicky/finicky.js"
-  finicky_config_target="$HOME/.finicky.js"
-
-  if ! finicky_app_is_installed
-  then
-    return 1
-  fi
-
-  # Replace a dangling link or one that points somewhere else.
-  if [ -L "$finicky_config_target" ]
-  then
-    if [ "$(readlink "$finicky_config_target")" = "$finicky_config_source" ]
-    then
-      return 0
-    fi
-    rm "$finicky_config_target"
-  fi
-
-  # A regular file with the same contents is safe to swap for the link. A
-  # different one may hold the user's own rules, so leave it alone.
-  if [ -e "$finicky_config_target" ]
-  then
-    if ! cmp -s "$finicky_config_target" "$finicky_config_source"
-    then
-      printf "\x1b[38;2;210;80;80m%s differs from %s; leaving it in place. Move it aside and re-run to link it.\x1b[0m\n" "$finicky_config_target" "$finicky_config_source"
-      return 1
-    fi
-    rm "$finicky_config_target"
-  fi
-
-  ln -s "$finicky_config_source" "$finicky_config_target"
-  printf "\x1b[38;2;196;147;58mSet Finicky as the default browser once by hand: System Settings → Desktop & Dock → Default web browser → Finicky.\x1b[0m\n"
-}
-
 prompt_user_for_update() {
   prompt=$1
   selected_option="yes"
@@ -506,8 +460,6 @@ nedryland_init() {
   run_install_step "shared skills" install_shared_skills || return $?
   run_install_step "cmux theme" install_cmux_theme || return $?
   run_install_step "Ghostty theme" install_ghostty_theme || return $?
-  run_install_step "Finicky" install_finicky_app || return $?
-  run_install_step "Finicky config" install_finicky_config || return $?
 }
 
 nedryland_update() {
@@ -517,7 +469,6 @@ nedryland_update() {
   run_optional_install_step "Codex skill symlinks" sync_codex_skill_links || return $?
   run_optional_install_step "cmux theme" install_cmux_theme || return $?
   run_optional_install_step "Ghostty theme" install_ghostty_theme || return $?
-  run_optional_install_step "Finicky config" install_finicky_config || return $?
 }
 
 # Check if we need to do an initial install of Nedryland

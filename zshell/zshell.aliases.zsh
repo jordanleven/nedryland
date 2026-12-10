@@ -3,7 +3,7 @@
 . "$(dirname "$0")/zshell.nedryland.zsh"
 . "$(dirname "$0")/zshell.temp-directory.zsh"
 . "$(dirname "$0")/zshell.force-refresh.zsh"
-. "$(dirname "$0")/zshell.devports.zsh"
+. "$(dirname "$0")/zshell.previews.zsh"
 
 alias nedryland_loaded="nedryland_loaded_show"
 alias tempdir="nedryland_create_temp_directory"
