@@ -15,34 +15,35 @@
 # other `- /code-review` line in Status is flagged as unparsed.
 #
 # REVIEWS is 1/1 when the last line on the head is `approved`, else 0/1.
-# NEXT says who the PR is waiting on:
-#   Agents  no approval on the head, or the last line on it is
-#           `changes requested` or `blockers` (draft or ready)
-#   Lead    draft and approved, and its stack holds the ready slot, or
-#           the slot is free and it heads the queue: the lead rebases,
-#           curates and marks it ready
-#   Queue   draft and approved, waiting for the slot (or for the rest of
-#           its stack to be approved)
-#   CI      ready and approved, checks running or failing, or none
-#           registered yet on a base branch that has .github/workflows
-#   You     ready and approved, and checks passing, or no checks
-#           registered and no .github/workflows on the base branch: the
-#           user's look, code review and merge; curation is checked
-#           separately
+# NEXT says who the PR is waiting on, in lifecycle order:
+#   Agents       no approval on the head, or the last line on it is
+#                `changes requested` or `blockers` (draft or ready)
+#   You (local)  draft and approved: the user's local look; the lead marks
+#                it ready after their OK (that OK isn't recorded, so there's
+#                no separate "Lead (mark ready)")
+#   CI           ready and approved, checks running or failing, or none
+#                registered yet on a base branch that has .github/workflows
+#   You (QA)     ready and approved, checks passing (or none registered and
+#                no .github/workflows on the base branch), and the head
+#                isn't curated: the user's QA look; the lead curates after
+#                their OK (shown here until the curated mark lands)
+#   You (merge)  as You (QA), and the head is curated: the user merges.
+#                The behind count is checked separately.
 #
-# Only one PR per repo holds the ready slot at a time. A stack (PRs whose
-# base is another open PR's head branch) counts as one. A stack holds the
-# slot when any PR in it is ready or has the `ready-slot` label, which the
-# lead adds when a PR takes the slot, before curating it as a draft. With
-# the slot free, the queue head is the stack with the lowest PR number
-# whose PRs are all approved drafts. More than one holder is flagged at
-# the end.
+# A head is curated when curate-commits' mark-curated.sh has marked it:
+# a comment by the gh user running this script whose body is exactly
+# "<!-- curate-commits -->", a newline, then "Curated for main at <sha>."
+# with the head's full SHA. Comments are read, every page of them, only
+# for PRs that could be You (QA) or You (merge) (ready, approved, checks
+# green) or that carry the `curated` label. Several PRs may be ready at
+# once.
 #
 # The `agent-reviewed` label is only a visible, filterable copy of the
 # Status line, which stays the source of truth. A PR is flagged when they
 # disagree: the label is on it but the head has no approval (a push since
 # the review, say, with no workflow removing the label), or the head is
-# approved but the label is missing.
+# approved but the label is missing. A `curated` label on a head the
+# marker comment doesn't name is flagged too.
 set -euo pipefail
 
 if [ $# -gt 0 ]; then
@@ -72,19 +73,28 @@ base_has_workflows() {
   [ "$has" = 1 ]
 }
 
+# Is <sha> the head mark-curated.sh last marked on PR <n>? It posts as the
+# gh user, so the same login is required. --paginate prints one JSON array
+# per page; jq -s merges them. Any error counts as not curated.
+me=""
+head_is_curated() {
+  local n=$1 sha=$2 count
+  if [ -z "$me" ]; then
+    me=$(gh api user --jq .login 2>/dev/null) || return 1
+  fi
+  count=$(gh api --paginate "repos/{owner}/{repo}/issues/$n/comments?per_page=100" 2>/dev/null |
+    jq -s --arg me "$me" --arg body "$(printf '<!-- curate-commits -->\nCurated for main at %s.' "$sha")" \
+      '[add // [] | .[] | select(.user.login == $me and .body == $body)] | length') || return 1
+  [ "${count:-0}" -gt 0 ]
+}
+
 # Fields are joined with \x1f rather than @tsv, so titles print as-is.
 sep=$'\x1f'
-printf '%-6s %-6s %-8s %-8s %-7s %s\n' PR STATE CHECKS REVIEWS NEXT TITLE
+printf '%-6s %-6s %-8s %-8s %-12s %s\n' PR STATE CHECKS REVIEWS NEXT TITLE
 # shellcheck disable=SC2016 # $head and $s are jq variables
-rows=$(gh pr list --state open --limit 1000 \
-  --json number,title,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup,body,labels \
-  --jq '
-    # A PR'"'"'s stack is named by its bottom PR: follow bases that are
-    # another open PR'"'"'s head branch.
-    def root($by; $heads; $n; $d):
-      ($heads[$by[$n | tostring].base]) as $up
-      | if $up != null and $up != $n and $d < 50 then root($by; $heads; $up; $d + 1) else $n end;
-    [.[] | (.headRefOid | ascii_downcase) as $head | [
+gh pr list --state open --limit 1000 \
+  --json number,title,isDraft,headRefOid,baseRefName,statusCheckRollup,body,labels \
+  --jq '.[] | (.headRefOid | ascii_downcase) as $head | [
       (.number | tostring),
       (if .isDraft then "draft" else "ready" end),
       ([.statusCheckRollup[]? | (.conclusion // .state // "")] as $s
@@ -117,41 +127,33 @@ rows=$(gh pr list --state open --limit 1000 \
         | ([.[] | select(.v != "unparsed" and (.sha as $sha | $head | startswith($sha)))] | last | .v // "none"),
           ([.[] | select(.v == "unparsed")] | length | tostring)),
       (if ([.labels[]?.name] | index("agent-reviewed")) != null then "1" else "0" end),
+      (if ([.labels[]?.name] | index("curated")) != null then "1" else "0" end),
+      $head,
       .baseRefName,
-      .title,
-      .headRefName,
-      (if ([.labels[]?.name] | index("ready-slot")) != null then "1" else "0" end)
-    ]]
-    | map({n: (.[0] | tonumber), state: .[1], checks: .[2], v: .[3], unparsed: .[4],
-           labeled: .[5], base: .[6], title: .[7], ref: .[8], slot: .[9]})
-    | (map({key: .ref, value: .n}) | from_entries) as $heads
-    | (map({key: (.n | tostring), value: .}) | from_entries) as $by
-    | map(. + {u: root($by; $heads; .n; 0)})
-    | group_by(.u)
-    | map({first: (map(.n) | min), prs: .,
-           holds: (map(.state == "ready" or .slot == "1") | any),
-           promotable: (map(.v == "approved" and .state == "draft") | all)}) as $units
-    | ($units | map(select(.holds)) | length) as $holders
-    | (if $holders == 0 then ($units | map(select(.promotable)) | map(.first) | min) else null end) as $qhead
-    | $units[] | .holds as $h | .first as $f | .prs[]
-    | (if .v != "approved" then "Agents"
-       elif .state == "ready" then "READY"
-       elif $h or $f == $qhead then "Lead"
-       else "Queue" end) as $next
-    | [(.n | tostring), .state, .checks, .v, .unparsed, .labeled, .base, $next,
-       ($holders | tostring), .title] | join("\u001f")' |
-  sort -n)
-
-[ -n "$rows" ] &&
-  while IFS="$sep" read -r number state checks verdict unparsed labeled base next _ title; do
-    if [ "$next" != "READY" ]; then
-      :
-    elif [ "$checks" = "pass" ]; then
-      next="You"
-    elif [ "$checks" = "-" ] && ! base_has_workflows "$base"; then
-      next="You"
-    else
+      .title
+    ] | join("\u001f")' |
+  sort -n |
+  while IFS="$sep" read -r number state checks verdict unparsed labeled curated_label head base title; do
+    green=0
+    if [ "$verdict" = "approved" ] && [ "$state" = "ready" ]; then
+      if [ "$checks" = "pass" ] || { [ "$checks" = "-" ] && ! base_has_workflows "$base"; }; then
+        green=1
+      fi
+    fi
+    curated=0
+    if [ "$green" = 1 ] || [ "$curated_label" = 1 ]; then
+      head_is_curated "$number" "$head" && curated=1
+    fi
+    if [ "$verdict" != "approved" ]; then
+      next="Agents"
+    elif [ "$state" = "draft" ]; then
+      next="You (local)"
+    elif [ "$green" = 0 ]; then
       next="CI"
+    elif [ "$curated" = 1 ]; then
+      next="You (merge)"
+    else
+      next="You (QA)"
     fi
     reviews="0/1"
     [ "$verdict" = "approved" ] && reviews="1/1"
@@ -165,10 +167,8 @@ rows=$(gh pr list --state open --limit 1000 \
     elif [ "$labeled" = 0 ] && [ "$verdict" = "approved" ]; then
       flag="$flag  <- approved, but no agent-reviewed label"
     fi
-    printf '%-6s %-6s %-8s %-8s %-7s %s%s\n' "#$number" "$state" "$checks" "$reviews" "$next" "$title" "$flag"
-  done <<<"$rows"
-
-holders=$(printf '%s\n' "$rows" | head -n 1 | cut -d "$sep" -f 9)
-if [ "${holders:-0}" -gt 1 ]; then
-  echo "<- $holders PRs or stacks hold the ready slot (ready or ready-slot label); one per repo"
-fi
+    if [ "$curated_label" = 1 ] && [ "$curated" = 0 ]; then
+      flag="$flag  <- curated label, but the head isn't curated"
+    fi
+    printf '%-6s %-6s %-8s %-8s %-12s %s%s\n' "#$number" "$state" "$checks" "$reviews" "$next" "$title" "$flag"
+  done
