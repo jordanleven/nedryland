@@ -24,6 +24,13 @@
 # templates keep their instructions). A fence closes only on the same
 # character, repeated at least as often as it opened.
 
+# A line outside a comment, with its complete comments removed: the text
+# left, and whether a comment opens and stays open at its end.
+def _strip_html:
+  gsub("<!--.*?-->"; "") as $s
+  | if ($s | test("<!--")) then {text: ($s | sub("<!--.*$"; "")), open: true}
+    else {text: $s, open: false} end;
+
 def _status_body_lines:
   gsub("\r"; "") | split("\n")
   | reduce .[] as $l ({in: false, fence: null, html: false, lines: []};
@@ -34,9 +41,10 @@ def _status_body_lines:
           then .fence = null else . end
       elif .html then
         if ($l | test("-->")) then
-          .html = false
-          | ($l | sub("^.*?-->"; "")) as $rest
-          | if .in then .lines += [$rest] else . end
+          # What follows the close may hold more comments, or open one.
+          ($l | sub("^.*?-->"; "") | _strip_html) as $r
+          | .html = $r.open
+          | if .in then .lines += [$r.text] else . end
         else . end
       elif ($l | test("^ {0,3}(```|~~~)")) then
         ($l | capture("^ {0,3}(?<f>`+|~+)") | .f) as $f
@@ -44,12 +52,9 @@ def _status_body_lines:
       elif ($l | test("^#{1,2}(\\s|$)")) then
         .in = ($l | test("^##\\s+Status\\s*$"; "i"))
       else
-        ($l | gsub("<!--.*?-->"; "")) as $s
-        | if ($s | test("<!--")) then
-            .html = true
-            | if .in then .lines += [($s | sub("<!--.*$"; ""))] else . end
-          elif .in then .lines += [$s]
-          else . end
+        ($l | _strip_html) as $r
+        | .html = $r.open
+        | if .in then .lines += [$r.text] else . end
       end)
   | .lines[];
 
