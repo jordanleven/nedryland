@@ -1,0 +1,94 @@
+# The review process
+
+How every PR Jordan's agents open gets to master. The tech-lead skill
+(`skills/tech-lead/SKILL.md`) runs it; this page covers what a repo needs
+to take part.
+
+1. **Agents review.** The lead runs one `/code-review` and checks the fixes.
+2. **Jordan looks, once.** The lead asks for his OK in one batched Orca
+   message. His OK covers the PR's diff, not a commit.
+3. **Agents curate, push and mark it ready,** with no further ask. CI runs.
+4. **Jordan merges,** from one batched "ready to merge" message, once
+   **Reviews Complete** is green.
+
+## The marks
+
+Each mark is a line in the PR body's `## Status` section that names who
+gave it and the commit it covers. Only the lead writes them:
+
+```
+- /code-review: <approved | changes requested | blockers> on <sha>
+- lead: fixes checked on <sha>
+- Jordan: OK on <sha> (Orca item <n>)
+```
+
+The curated mark is the curate-commits marker comment (`<!-- curate-commits -->`).
+
+**Same-diff rule.** A mark on commit X holds for head H when `tree(X) ==
+tree(H)`, or when the patch-ids of their diffs against the base match
+(`git diff -U0 $(git merge-base <base> X) X | git patch-id --stable`, plus
+file modes and binary blobs). A rebase or squash keeps a mark; any change
+to the diff drops it. The curated mark holds across a plain rebase (the
+same commits, replayed), but not a reshaped history.
+`skills/curate-commits/same-diff.sh` implements both rules.
+
+Labels mirror the marks: `agent-reviewed`, `jordan-reviewed` and `curated`.
+
+## Reviews Complete
+
+`.github/workflows/review-marks.yml` is a reusable workflow. Each repo
+calls it from a thin caller on `pull_request_target` (and on push to the
+default branch, to recheck open PRs that fall behind). Its job, **Reviews
+Complete**:
+
+- never checks out PR code: it fetches commits into a bare repo only to
+  compare them;
+- works out the three marks from Status and the marker comment, with the
+  same-diff rule, and syncs the labels to them;
+- passes only when the head is agent-approved, Jordan-OK'd, curated and 0
+  commits behind the base;
+- fails closed on any API or git error, and drops the mark labels;
+- counts Status lines only when the body was last edited by a trusted user
+  (the repo owner by default; the `trusted-users` input adds more, e.g. a
+  future bot account) and the PR isn't from a fork;
+- passes Dependabot PRs untouched (the `exempt-authors` input).
+
+Run its tests with `bash .github/review-marks/test.sh`.
+
+## Opting a repo in
+
+```
+scripts/setup-review-process.sh <owner/repo>
+```
+
+1. It creates the three labels.
+2. It opens a draft PR on branch `review-process` that adds
+   `.github/workflows/review-marks.yml` (the caller, from
+   `docs/review-marks-caller.yml`), adds a `## Status` section to the PR
+   template (or creates a template), and removes `drop-curated-label.yml`,
+   which Reviews Complete replaces.
+3. Review and merge that PR like any other.
+4. Run the script again. On a public repo, or a private one on a paid
+   plan, it offers to make **Review Marks / Reviews Complete** a required
+   check (`--require` or `--no-require` answer without asking). Admins
+   aren't enforced, so Jordan can still bypass it.
+
+Every step checks first, so running it again is safe.
+
+**GitHub Free and private repos.** Free has no branch protection or
+rulesets for private repos (the API answers 403), so Reviews Complete
+can't be required on jordanleven.com. It still runs and still shows red
+or green on every PR; the lead checks it before each "ready to merge"
+batch.
+
+**Calling from private repos.** Nedryland is public, so any repo can call
+its workflow; nothing in Nedryland's Actions settings needs to change. If
+Nedryland ever goes private, other private repos can call its workflows
+only after Nedryland's Settings > Actions > General > Access is set to
+"Accessible from repositories owned by the user 'jordanleven'". A caller
+repo must also allow actions and reusable workflows from outside it
+(jordanleven.com and force-refresh allow all today).
+
+**Pinning.** The caller uses `@main`, so a change merged here reaches
+every repo on its next run. To pin, use a SHA in the `uses:` line and pass
+the same SHA as the `nedryland-ref` input.
