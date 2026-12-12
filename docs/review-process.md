@@ -24,11 +24,15 @@ gave it and the commit it covers. Only the lead writes them:
 
 The curated mark is the curate-commits marker comment (`<!-- curate-commits -->`).
 
-**Same-diff rule.** A mark on commit X holds for head H when `tree(X) ==
-tree(H)`, or when the patch-ids of their diffs against the base match
-(`git diff -U0 $(git merge-base <base> X) X | git patch-id --stable`, plus
-file modes and binary blobs). A rebase or squash keeps a mark; any change
-to the diff drops it. The curated mark holds across a plain rebase (the
+**Same-diff rule.** A mark on commit X holds for head H when their diffs
+against the base are the same: `tree(X) == tree(H)` with the same merge
+base, or the same text of `git diff -U3 --full-index --binary
+$(git merge-base <base> X) X`, with the `index` lines and hunk line
+numbers stripped (plus file modes and binary blobs). Whitespace and
+position count, so re-indenting or moving a line drops the mark. A rebase
+or squash keeps it, unless the base changed lines within three lines of
+the PR's hunks: then it errs towards asking again. `git patch-id` isn't
+used, since it ignores whitespace and position. The curated mark holds across a plain rebase (the
 same commits, replayed), but not a reshaped history.
 `skills/curate-commits/same-diff.sh` implements both rules.
 

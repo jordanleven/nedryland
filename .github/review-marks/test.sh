@@ -107,6 +107,21 @@ case "$args" in
 esac
 GH
 chmod +x "$bin/gh"
+
+# A git that fails any call whose arguments match $FAIL_GIT, for the
+# fail-closed cases. Only on PATH when a case sets FAIL_GIT.
+real_git=$(command -v git)
+gitbin="$tmp/gitbin"
+mkdir -p "$gitbin"
+cat >"$gitbin/git" <<GIT
+#!/usr/bin/env bash
+if [ -n "\${FAIL_GIT:-}" ] && printf '%s' "\$*" | grep -q -- "\$FAIL_GIT"; then
+  echo "fatal: simulated failure" >&2
+  exit 128
+fi
+exec "$real_git" "\$@"
+GIT
+chmod +x "$gitbin/git"
 export PATH="$bin:$PATH" ORIGIN="$origin"
 
 # --- Cases ---------------------------------------------------------------------
@@ -133,7 +148,9 @@ case_() {
     }}}}' >"$MOCK/pr.json"
   printf '%s' "$comments" >"$MOCK/comments.json"
   local out got_exit got_labels
-  out=$(REPO=jordanleven/example PR_NUMBER=7 REMOTE_URL="file://$origin" MARKER_WAIT=0 \
+  local path=$PATH
+  [ -z "${FAIL_GIT:-}" ] || path="$gitbin:$PATH"
+  out=$(PATH="$path" REPO=jordanleven/example PR_NUMBER=7 REMOTE_URL="file://$origin" MARKER_WAIT=0 \
     GH_TOKEN='' bash "$script" 2>&1)
   got_exit=$?
   got_labels=$(sort "$MOCK/labels" | paste -sd, -)
@@ -196,6 +213,10 @@ case_ "lines in an HTML comment don't count" "$x" \
   "$(status '<!--' "- /code-review: approved on $x" '-->' "<!-- - Jordan: OK on $x (Orca item 1) -->")" \
   "[]" "" 1 ""
 
+case_ "a comment reopened after a close on the same line hides what follows" "$x" \
+  "$(status '<!-- one' "--> <!-- two" "- /code-review: approved on $x" '-->')" \
+  "[]" "" 1 ""
+
 case_ "a heading inside an HTML comment doesn't end Status" "$x" \
   "$(status '<!--' '## Example' '-->' "- /code-review: approved on $x")" \
   "[]" "" 1 "add agent-reviewed"
@@ -227,6 +248,94 @@ FAIL="api graphql" case_ "an API error reading the PR fails closed" "$x" "" "[]"
 FAIL="comments" case_ "an API error reading comments fails closed and drops labels" "$x_rebased" \
   "$(status "- /code-review: approved on $x_rebased" "- Jordan: OK on $x_rebased (Orca item 1)")" \
   "[]" "agent-reviewed,jordan-reviewed" 2 "remove agent-reviewed,remove jordan-reviewed"
+
+FAIL_GIT="diff --raw" case_ "a git failure comparing commits fails closed" "$x_rebased" \
+  "$(status "- /code-review: approved on $x" "- Jordan: OK on $x (Orca item 1)")" \
+  "$(marker "$x_rebased")" "agent-reviewed,curated" 2 "remove agent-reviewed,remove curated"
+
+FAIL="labels\[\]=jordan-reviewed" case_ "a label added this run is dropped when a later call fails" "$x_rebased" \
+  "$(status "- /code-review: approved on $x_rebased" "- Jordan: OK on $x_rebased (Orca item 1)")" \
+  "$(marker "$x_rebased")" "" 2 "add agent-reviewed,remove agent-reviewed"
+
+# --- recheck-open-prs.sh -------------------------------------------------------
+
+# One re-run fails: the other still happens, and the job fails at the end.
+rbin="$tmp/recheck-bin"
+mkdir -p "$rbin"
+cat >"$rbin/gh" <<'GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$RECHECK_CALLS"
+case "$*" in
+  *"/pulls?state=open"*) printf '1 aaaa\n2 bbbb\n' ;;
+  *"head_sha=aaaa"*) echo "11 completed" ;;
+  *"head_sha=bbbb"*) echo "22 completed" ;;
+  *"runs/11/rerun"*) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;
+  *"runs/22/rerun"*) ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$rbin/gh"
+export RECHECK_CALLS="$tmp/recheck-calls"
+: >"$RECHECK_CALLS"
+PATH="$rbin:$PATH" REPO=jordanleven/example BASE_BRANCH=master \
+  WORKFLOW_REF=jordanleven/example/.github/workflows/review-marks.yml@refs/heads/master \
+  bash "$here/recheck-open-prs.sh" >/dev/null 2>&1
+got=$?
+if [ "$got" = 2 ] && grep -q 'runs/22/rerun' "$RECHECK_CALLS"; then
+  pass=$((pass + 1)); echo "ok   recheck: a failed re-run warns, the rest still run, then it fails"
+else
+  failed=$((failed + 1)); echo "FAIL recheck: exit $got"; sed 's/^/     | /' "$RECHECK_CALLS"
+fi
+
+# --- setup-review-process.sh ---------------------------------------------------
+
+setup="$here/../../scripts/setup-review-process.sh"
+sbin="$tmp/setup-bin"
+mkdir -p "$sbin"
+cat >"$sbin/gh" <<'GH'
+#!/usr/bin/env bash
+case "$*" in
+  "auth status") ;;
+  "api repos/o/r") jq -n --arg b "$SETUP_BRANCH" '{default_branch: $b, visibility: "public", permissions: {admin: false}}' ;;
+  "api user --jq .login") echo tester ;;
+  "api repos/o/r/labels/"*) ;;
+  "pr list"*) ;;
+  "repo clone"*) git clone -q --depth 1 --branch "$SETUP_BRANCH" "file://$SETUP_ORIGIN" "$4" ;;
+  "pr create"*) echo https://github.com/o/r/pull/1 ;;
+  "api repos/o/r/contents/"*) ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$sbin/gh"
+setup_check() { # <name> <ok?>
+  if [ "$2" = 0 ]; then pass=$((pass + 1)); echo "ok   setup: $1"
+  else failed=$((failed + 1)); echo "FAIL setup: $1"; printf '%s\n' "$setup_out" | sed 's/^/     | /'; fi
+}
+
+# A default branch with a slash, and no admin rights.
+export SETUP_ORIGIN="$tmp/setup-origin.git" SETUP_BRANCH=release/2026
+git init -q --bare "$SETUP_ORIGIN"
+s="$tmp/setup-seed"
+git init -q "$s"
+git -C "$s" checkout -q -b "$SETUP_BRANCH"
+printf 'readme\n' >"$s/README"
+git -C "$s" add README
+git -C "$s" commit -q -m "chore: Start"
+git -C "$s" push -q "$SETUP_ORIGIN" "$SETUP_BRANCH"
+setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
+caller=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/workflows/review-marks.yml 2>/dev/null)
+printf '%s' "$caller" | grep -qF "branches: [ release/2026 ]"
+setup_check "a branch name with a slash lands in the caller" $?
+printf '%s' "$setup_out" | grep -q "needs admin rights on o/r, which tester doesn't have"
+setup_check "missing admin rights are named" $?
+
+# Files already in place on the default branch, with a leftover
+# review-process branch: nothing to push, so the leftover doesn't matter.
+git --git-dir="$SETUP_ORIGIN" update-ref "refs/heads/$SETUP_BRANCH" review-process
+setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
+rc=$?
+[ "$rc" = 0 ] && printf '%s' "$setup_out" | grep -q "files: already in place"
+setup_check "a leftover branch doesn't matter when nothing changes" $?
 
 # --- same-diff.sh on its own ---------------------------------------------------
 
@@ -300,6 +409,12 @@ near_master=$(commit app.txt "$(lines 20 '8=master eight')" "chore: Touch eight"
 g checkout -q -b near-rebased "$x"
 g rebase -q "$near_master" >/dev/null
 check_sd "base changing a context line doesn't match" 1 "$near_master" "$x" HEAD
+
+# A git failure is exit 2, not "doesn't match".
+(cd "$w" && PATH="$gitbin:$PATH" FAIL_GIT="diff --raw" bash "$sd" master "$x" "$x_rebased")
+got=$?
+if [ "$got" = 2 ]; then pass=$((pass + 1)); echo "ok   same-diff: git failure exits 2"
+else failed=$((failed + 1)); echo "FAIL same-diff: git failure exits 2: exit $got"; fi
 
 # A mode-only change counts as a change.
 g checkout -q -b modes "$x_rebased"

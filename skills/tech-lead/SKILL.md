@@ -174,9 +174,11 @@ check and `pr-status.sh` parse them:
 ```
 
 Before the review, the line is `- /code-review: pending`. A mark on X
-holds for head H when `tree(X) == tree(H)`, or when the patch-ids of
-their diffs against the base match. `~/.claude/skills/curate-commits/same-diff.sh
-<base> <X> <H>` answers it (exit 0 when it holds). The curated mark is the
+holds for head H when their diffs against the base are the same,
+whitespace and position included: the same tree from the same merge base,
+or the same diff text. `~/.claude/skills/curate-commits/same-diff.sh
+<base> <X> <H>` answers it (exit 0 when it holds, 1 when it doesn't, 2
+when git failed). The curated mark is the
 curate-commits marker comment, and holds across a plain rebase of the same
 commits (`same-diff.sh --history`). So after a curate or a rebase you
 write nothing new; after a fix you do (step 2).
