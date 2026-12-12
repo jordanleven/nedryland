@@ -234,7 +234,14 @@ holds_for_head() {
       return
     fi
   done <<<"$diff_cache"
-  if sd_same_diff "$base_ref" "$full" "$head"; then answer=yes; else answer=no; fi
+  # 2 means git failed (or timed out), not "different": fail closed.
+  local rc=0
+  sd_same_diff "$base_ref" "$full" "$head" || rc=$?
+  case "$rc" in
+    0) answer=yes ;;
+    1) answer=no ;;
+    *) die "git failed comparing $full with the head" ;;
+  esac
   diff_cache="$diff_cache$full $answer"$'\n'
   [ "$answer" = yes ]
 }
@@ -294,10 +301,18 @@ while :; do
   read_marker
   if [ -n "$marked" ]; then
     resolve_sha "$marked"
-    if [ -n "$full" ] && sd_same_history "$base_ref" "$full" "$head"; then
-      curated=true
-      curated_note="marker on ${full:0:7}"
-      break
+    if [ -n "$full" ]; then
+      rc=0
+      sd_same_history "$base_ref" "$full" "$head" || rc=$?
+      case "$rc" in
+        0)
+          curated=true
+          curated_note="marker on ${full:0:7}"
+          break
+          ;;
+        1) ;;
+        *) die "git failed comparing the curated $full with the head" ;;
+      esac
     fi
     curated_note="marker on ${marked:0:7}, not this history"
   fi
@@ -318,10 +333,12 @@ sync_label() { # <label> <true|false>
   if $2 && ! has_label "$1"; then
     gh api -X POST "repos/$REPO/issues/$PR_NUMBER/labels" -f "labels[]=$1" --silent ||
       die "Could not add the $1 label"
+    current_labels="$current_labels"$'\n'"$1"
     echo "Added $1."
   elif ! $2 && has_label "$1"; then
     gh api -X DELETE "repos/$REPO/issues/$PR_NUMBER/labels/$1" --silent ||
       die "Could not remove the $1 label"
+    current_labels=$(printf '%s\n' "$current_labels" | grep -vx "$1" || true)
     echo "Removed $1."
   fi
 }
