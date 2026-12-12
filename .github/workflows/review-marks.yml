@@ -1,0 +1,110 @@
+name: 'Review Marks'
+
+# The shared "Reviews Complete" check for Jordan's review process (see
+# docs/review-process.md). A repo opts in with a thin caller workflow,
+# docs/review-marks-caller.yml, which scripts/setup-review-process.sh adds.
+#
+# On pull_request_target, Reviews Complete works out the pull request's
+# agent-reviewed, jordan-reviewed and curated marks from its `## Status`
+# lines and curate-commits marker, using the same-diff rule, syncs the
+# labels to them, and passes only when all three hold for the head and
+# it's 0 commits behind its base. See .github/review-marks/review-marks.sh.
+#
+# On a push to a base branch, Recheck Open PRs re-runs Reviews Complete on
+# the open pull requests into it, so none stays green while it's behind.
+#
+# pull_request_target hands a writable token to any pull request. That's
+# safe here only because no job checks out or runs the pull request's
+# code: the scripts come from this repo, and the pull request's commits
+# are fetched into a bare repository only to compare them. Never add a
+# checkout of the head.
+on:
+  workflow_call:
+    inputs:
+      nedryland-ref:
+        description: >-
+          The ref of jordanleven/nedryland to take the scripts from. Keep
+          it the same as the ref in the caller's `uses:` line.
+        type: string
+        default: main
+      trusted-users:
+        description: >-
+          Logins whose Status edits and curate comments count, space or
+          comma separated. Empty means the repo's owner.
+        type: string
+        default: ''
+      exempt-authors:
+        description: >-
+          Authors outside the review process, whose pull requests pass
+          untouched.
+        type: string
+        default: dependabot
+
+permissions: {}
+
+jobs:
+  reviews-complete:
+    name: Reviews Complete
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # A newer event decides for itself.
+    concurrency:
+      group: review-marks-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # Labels and comments on a pull request take pull-requests access;
+    # contents: read lets the bare fetch work on a private repo.
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Get the review-marks scripts
+        uses: actions/checkout@v7
+        with:
+          repository: jordanleven/nedryland
+          ref: ${{ inputs.nedryland-ref }}
+          path: nedryland
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/review-marks/
+            skills/curate-commits/same-diff.sh
+            skills/tech-lead/status-lines.jq
+
+      - name: Work out the marks and sync the labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_ACTION: ${{ github.event.action }}
+          TRUSTED_USERS: ${{ inputs.trusted-users }}
+          EXEMPT_AUTHORS: ${{ inputs.exempt-authors }}
+        run: bash nedryland/.github/review-marks/review-marks.sh
+
+  recheck-open-prs:
+    name: Recheck Open PRs
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Get the review-marks scripts
+        uses: actions/checkout@v7
+        with:
+          repository: jordanleven/nedryland
+          ref: ${{ inputs.nedryland-ref }}
+          path: nedryland
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/review-marks/
+
+      - name: Re-run Reviews Complete on open pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.ref_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: bash nedryland/.github/review-marks/recheck-open-prs.sh
