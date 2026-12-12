@@ -4,13 +4,15 @@ description: Curate the commit history of the current branch — either as a rev
 disable-model-invocation: true
 ---
 
-Start by asking the user which mode to use:
+Start by asking the user which mode to use, unless your brief already names one:
 
 > **How would you like to curate the commits?**
 > 1. **Regular curation** — reorganize into a reviewer-friendly narrative (best for PR review)
 > 2. **Curate for main** — collapse into clean, atomic commits ready to land on main
 
 Wait for the user's answer, then follow the instructions for that mode below.
+
+**When the PR has the `jordan-reviewed` label,** the user has already OK'd its diff, and that OK covers any history with the same diff. In Mode 2, curate and push straight away: don't wait for approval of the plan or the commit messages (see [With jordan-reviewed](#with-jordan-reviewed)). Without the label, every approval below still applies.
 
 Both modes use scripts bundled with this skill in `~/.claude/skills/curate-commits/`. Run them from the repo being curated. If HEAD is detached, pass the branch being curated as `--branch <name>` to `lease.sh`, `push.sh` and `mark-curated.sh` (see [Pushing safely](#pushing-safely)).
 
@@ -187,11 +189,11 @@ The plan must list every commit currently on the branch, grouped by the proposed
 - For drops, add a row with action `drop` and explain why.
 - End with: **Proceed with this plan?**
 
-**Never drop a commit without listing it explicitly in the plan and explaining why.** Always wait for the user to approve.
+**Never drop a commit without listing it explicitly in the plan and explaining why.** Always wait for the user to approve, unless the PR has `jordan-reviewed`: then report the plan and go on.
 
 #### 3. Execute after approval
 
-Once the user approves, record the lease for the push in step 5, then rebase:
+Once the user approves (or straight away, with `jordan-reviewed`), note the head you started from (`git rev-parse HEAD`), record the lease for the push in step 5, then rebase:
 
 ```
 ~/.claude/skills/curate-commits/lease.sh
@@ -231,7 +233,15 @@ When squashing multiple commits into one, write a unified message that captures 
 
 #### 5. Push the rewritten history
 
-**Do not push unless the user explicitly asks you to.** When asked, push and mark the PR with the line `lease.sh` printed in step 3 (a SHA, or `none`):
+**Push when the user asks you to, or when the PR has `jordan-reviewed` and the diff is unchanged.** Otherwise do not push. With `jordan-reviewed`, first check the curated history makes the same change as the head you started from, against the base `survey.sh` printed:
+
+```
+~/.claude/skills/curate-commits/same-diff.sh <main-branch> <starting-head> HEAD
+```
+
+Exit 0 means the same diff: push. Anything else means the curation changed the diff (a conflict resolved differently, a dropped commit): don't push; report it, because the user's OK no longer covers it.
+
+Push and mark the PR with the line `lease.sh` printed in step 3 (a SHA, or `none`):
 
 ```
 ~/.claude/skills/curate-commits/mark-curated.sh <recorded-lease>
@@ -244,6 +254,17 @@ Do not push any other way in this mode, and do not split the push from the marki
 After curating, output a summary of the final commit list (one line per commit) and a brief explanation of what was consolidated and why the resulting history is the right shape for main.
 
 ---
+
+### With jordan-reviewed
+
+The tech lead adds `jordan-reviewed` only after the user OK'd the PR's diff. That OK is for the change, not the commits, so in Mode 2:
+
+- skip the questions: don't ask for the mode (it's Mode 2), the plan, or the commit messages;
+- still list every commit and what happened to it in your summary (step 6), and still never drop a commit silently;
+- push only if `same-diff.sh` says the diff is unchanged (step 5);
+- the same goes for a later rebase of a curated PR that fell behind: rebase onto the fresh base, check `same-diff.sh`, then push with `mark-curated.sh`.
+
+Mode 1 is unchanged: it still waits for the user.
 
 ## Pushing safely
 
@@ -272,7 +293,7 @@ Only Mode 2 does this. `mark-curated.sh` runs these steps in order:
 4. **Posts the marker comment** with the new head SHA. It reads every page of comments. If the PR already has marker comments from this account, it edits the newest one and deletes the rest, so exactly one remains.
 5. **Adds the `curated` label** last. It creates the label only when `repos/{owner}/{repo}/labels/curated` returns 404, so a repo's own color and description are kept.
 
-The order matters because of a race. In repos with a drop-label Action, such as jordanleven.com, every push triggers the Action, which waits up to 60 seconds for a marker comment naming the new head before it removes the `curated` label. The push and the comment share one script so the comment lands inside that window, and the comment goes before the label, so the Action finds a matching marker and the label survives.
+The order matters because of a race. In repos with a drop-label Action, such as jordanleven.com's Drop Curated Label or the shared Reviews Complete check, every push triggers the Action, which waits up to 60 seconds for a marker comment naming the new head before it removes the `curated` label. The push and the comment share one script so the comment lands inside that window, and the comment goes before the label, so the Action finds a matching marker and the label survives.
 
 If any GitHub call fails after the push (auth, network, rate limits), the script prints an error and exits non-zero. Tell the user the push succeeded but the PR is not marked. Once the problem is fixed, mark the PR without pushing again:
 
@@ -284,10 +305,10 @@ If any GitHub call fails after the push (auth, network, rate limits), the script
 
 ### Rules
 
-- **Use the user's own `gh` auth.** Never set `GH_TOKEN` or `GITHUB_TOKEN` or use any other token. The Action only trusts marker comments from the `jordanleven` account.
+- **Use the user's own `gh` auth.** Never set `GH_TOKEN` or `GITHUB_TOKEN` or use any other token. The Actions (Drop Curated Label, and the shared Reviews Complete check) only trust marker comments from the `jordanleven` account.
 - **Keep the marker out of history.** Never put it in the PR body or in commit messages, where squash merges would carry it into main.
 - **Do not change the marker's wording.** Other tools match the first line `<!-- curate-commits -->` and the second line `Curated for main at <full SHA>.` exactly.
 
 ### When the mark goes stale
 
-The mark applies only to the exact SHA it names, so any later push makes it stale. In repos with a drop-label Action, such as jordanleven.com, that Action removes the `curated` label on the next push. Repos without one keep the label until someone curates again, so there a stale label can stay on the PR. After pushing review fixes, curate for main again: the new push refreshes the comment with the new SHA and puts the label back.
+The mark names one SHA, so any later push makes it stale. In repos with a drop-label Action, such as jordanleven.com, that Action removes the `curated` label on the next push. Reviews Complete keeps the label across a plain rebase of the same commits onto a newer base, and drops it for anything else. Repos without either keep the label until someone curates again, so there a stale label can stay on the PR. After pushing review fixes, curate for main again: the new push refreshes the comment with the new SHA and puts the label back.
