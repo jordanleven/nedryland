@@ -1,0 +1,45 @@
+name: 'Test Review Marks'
+
+on:
+  pull_request:
+    paths:
+      - '.github/review-marks/**'
+      - '.github/workflows/review-marks.yml'
+      - '.github/workflows/test-review-marks.yml'
+      - 'docs/review-marks-caller.yml'
+      - 'scripts/setup-review-process.sh'
+      - 'skills/curate-commits/same-diff.sh'
+      - 'skills/tech-lead/pr-status.sh'
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test Review Marks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Lint the scripts
+        run: >-
+          shellcheck -x
+          .github/review-marks/*.sh
+          scripts/setup-review-process.sh
+          skills/curate-commits/same-diff.sh
+          skills/tech-lead/pr-status.sh
+
+      - name: Lint the workflows
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color .github/workflows/*.yml
+          sed 's/__DEFAULT_BRANCH__/master/' docs/review-marks-caller.yml >"$RUNNER_TEMP/caller.yml"
+          ./actionlint -color "$RUNNER_TEMP/caller.yml"
+
+      - name: Run the test harness
+        run: bash .github/review-marks/test.sh
