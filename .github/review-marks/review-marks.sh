@@ -20,6 +20,8 @@
 #   MARKER_WAIT     seconds to wait for a curate comment naming a new head
 #                   (default: 60 on synchronize, else 0)
 #   MARKER_POLL     seconds between those checks (default: 10)
+#   FETCH_TIMEOUT   seconds allowed for each git fetch (default: 90)
+#   SD_TIMEOUT      seconds allowed for each other git call (default: 120)
 #
 # The marks, each for the current head H:
 #   agent-reviewed   The last of the `/code-review: <verdict> on <sha>` and
@@ -175,8 +177,15 @@ git config remote.origin.partialclonefilter blob:none
 if [ -n "${GH_TOKEN:-}" ] && [ "${remote_url#https://}" != "$remote_url" ]; then
   git config http.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
 fi
+# Each fetch gets its own time limit, and a stalled transfer gives up
+# early, so one slow fetch can't eat the job's timeout.
+export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
 fetch() {
-  git fetch -q --no-tags --filter=blob:none origin "$@"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${FETCH_TIMEOUT:-90}" git fetch -q --no-tags --filter=blob:none origin "$@"
+  else
+    git fetch -q --no-tags --filter=blob:none origin "$@"
+  fi
 }
 base_ref=refs/remotes/origin/base
 fetch "+refs/heads/$base_branch:$base_ref" "+$head:refs/review/head" ||
@@ -301,7 +310,7 @@ while :; do
   waited=$((waited + marker_poll))
 done
 
-behind=$(git rev-list --count "$head..$base_ref") || die "Could not count commits behind $base_branch"
+behind=$(sd_git rev-list --count "$head..$base_ref") || die "Could not count commits behind $base_branch"
 
 # --- Labels ------------------------------------------------------------------
 

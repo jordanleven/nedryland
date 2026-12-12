@@ -78,6 +78,16 @@ base_has_workflows() {
 
 me=$(gh api user --jq .login)
 
+# Each fetch gets its own time limit (FETCH_TIMEOUT, default 90 seconds)
+# when a `timeout` command exists, so one stuck fetch can't hang the table.
+fetch() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${FETCH_TIMEOUT:-90}" git fetch -q --no-tags origin "$@" </dev/null
+  else
+    git fetch -q --no-tags origin "$@" </dev/null
+  fi
+}
+
 # A Status SHA as a full, fetched commit in $full, or empty when it can't
 # be found.
 resolve_sha() {
@@ -86,7 +96,7 @@ resolve_sha() {
   [ -n "$full" ] && return 0
   full=$(gh api "repos/{owner}/{repo}/commits/$short" --jq .sha </dev/null 2>/dev/null) || full=""
   [ -n "$full" ] || return 0
-  git fetch -q --no-tags origin "$full" 2>/dev/null || full=""
+  fetch "$full" 2>/dev/null || full=""
 }
 
 # The SHA in the newest curate-commits marker comment by the gh user.
@@ -132,7 +142,7 @@ gh pr list --state open --limit 1000 \
     ] | join("\u001f")' |
   sort -n |
   while IFS="$sep" read -r number state checks marks labels head base title; do
-    git fetch -q --no-tags origin "+refs/heads/$base:refs/remotes/origin/$base" "refs/pull/$number/head" </dev/null 2>/dev/null ||
+    fetch "+refs/heads/$base:refs/remotes/origin/$base" "refs/pull/$number/head" 2>/dev/null ||
       echo "warning: could not fetch #$number or $base from origin" >&2
     base_ref="refs/remotes/origin/$base"
 
@@ -163,7 +173,7 @@ gh pr list --state open --limit 1000 \
       resolve_sha "$marked"
       [ -n "$full" ] && sd_same_history "$base_ref" "$full" "$head" && curated=1
     fi
-    behind=$(git rev-list --count "$head..$base_ref" 2>/dev/null) || behind="?"
+    behind=$(sd_git rev-list --count "$head..$base_ref" 2>/dev/null) || behind="?"
 
     green=0
     if [ "$checks" = "pass" ] || { [ "$checks" = "-" ] && ! base_has_workflows "$base"; }; then

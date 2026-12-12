@@ -9,16 +9,23 @@
 # 2 on a usage error. It prints nothing on success.
 #
 # Same diff (the default). An approval on <approved> counts for <head>
-# when the two have the same tree (the fast path), or when the change each
-# makes against <base> is the same: the diff from `git merge-base <base>
-# <commit>` to the commit, taken with -U0 so that changes on <base> next to
-# the PR's hunks don't break the match, then hashed. The hash is `git
-# patch-id --stable` of that diff, plus each file's status and modes (so a
-# mode-only change counts) and the new blob of each binary file (older
-# git's patch-id ignores binary content). A rebase that leaves the change
-# alone keeps the match; any edit to the change breaks it. An empty change,
-# a missing commit or no merge base never matches, so the rule errs on the
-# side of asking again.
+# when the change each makes against <base> is the same: the diff from
+# `git merge-base <base> <commit>` to the commit. The fast path is the same
+# tree, but only when both commits also have the same merge base: the same
+# tree on a moved base can hide a change (undoing what the base added, for
+# one). Otherwise the diffs are compared as text: `git diff -U3
+# --full-index --binary`, with the `index` lines (which name the base's
+# blobs) and the @@ line numbers stripped, then hashed with each file's
+# status and modes and the new blob of each binary file. Whitespace and
+# context count, so re-indenting a line or moving it breaks the match, and
+# so can a change on <base> within three lines of the PR's hunks; a rebase
+# that touches neither keeps it. `git patch-id` isn't used: it ignores
+# whitespace and where in a file a hunk sits. An empty change, a missing
+# commit, no merge base or a git call that times out never matches, so the
+# rule errs on the side of asking again.
+#
+# Every git call is limited to SD_TIMEOUT seconds (default 120) when a
+# `timeout` command exists; set SD_TIMEOUT to empty to turn that off.
 #
 # Same history (--history). The curated mark on <curated> counts for
 # <head> when they are the same commit, or when <head> replays the same
@@ -31,9 +38,15 @@
 # the review-marks workflow and tech-lead's pr-status.sh both do.
 
 # Fixed diff settings, whatever the user's config says.
+# Each call is time-limited, since a blobless clone may fetch blobs lazily.
 sd_git() {
-  git -c core.quotePath=true -c diff.noprefix=false -c diff.mnemonicPrefix=false \
-    -c diff.renames=false -c diff.external= "$@"
+  if [ -n "${SD_TIMEOUT-120}" ] && command -v timeout >/dev/null 2>&1; then
+    timeout "${SD_TIMEOUT-120}" git -c core.quotePath=true -c diff.noprefix=false \
+      -c diff.mnemonicPrefix=false -c diff.renames=false -c diff.external= "$@"
+  else
+    git -c core.quotePath=true -c diff.noprefix=false -c diff.mnemonicPrefix=false \
+      -c diff.renames=false -c diff.external= "$@"
+  fi
 }
 
 sd_commit() {
@@ -42,37 +55,41 @@ sd_commit() {
 
 # The change from <from> to <to>, as one hash. Fails when there's no change.
 sd_change_id() {
-  local from=$1 to=$2 pid raw bins path blob
-  raw=$(sd_git diff --raw --no-renames --no-abbrev "$from" "$to" |
+  local from=$1 to=$2 text raw bins path blob
+  raw=$(set -o pipefail; sd_git diff --raw --no-renames --no-abbrev "$from" "$to" |
     sed -E 's/^(:[0-7]+ [0-7]+) [0-9a-f]+ [0-9a-f]+ /\1 /') || return 1
   [ -n "$raw" ] || return 1
-  pid=$(sd_git diff -U0 --full-index --binary --no-renames --no-ext-diff --no-textconv --no-color \
-    "$from" "$to" | sd_git patch-id --stable) || return 1
-  pid=${pid%% *}
+  # The diff's text, whitespace and all, without what depends on the base:
+  # the index line's blob names and the hunk headers' line numbers (and
+  # the function name after them, taken from the old file).
+  text=$(set -o pipefail; sd_git diff -U3 --full-index --binary --no-renames --no-ext-diff --no-textconv --no-color \
+    "$from" "$to" |
+    sed -E -e '/^index [0-9a-f]+\.\.[0-9a-f]+( [0-7]+)?$/d' \
+      -e 's/^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@.*$/@@/' |
+    sd_git hash-object --stdin) || return 1
   bins=""
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     blob=$(sd_git rev-parse -q --verify "$to:$path") || blob=deleted
     bins="$bins$path $blob"$'\n'
   done < <(sd_git diff --numstat --no-renames "$from" "$to" | awk -F '\t' '$1 == "-" && $2 == "-" { print $3 }')
-  printf 'patch-id %s\n%s\n%s' "$pid" "$raw" "$bins" | sd_git hash-object --stdin
-}
-
-# The change a commit makes against the point where it left <base>.
-sd_branch_change_id() {
-  local base=$1 commit=$2 mb
-  mb=$(sd_git merge-base "$base" "$commit") || return 1
-  sd_change_id "$mb" "$commit"
+  printf 'diff %s\n%s\n%s' "$text" "$raw" "$bins" | sd_git hash-object --stdin
 }
 
 sd_same_diff() {
-  local base=$1 approved head a b
+  local base=$1 approved head mb_a mb_h a b
   approved=$(sd_commit "$2") || return 1
   head=$(sd_commit "$3") || return 1
   [ "$approved" = "$head" ] && return 0
-  [ "$(sd_git rev-parse "$approved^{tree}")" = "$(sd_git rev-parse "$head^{tree}")" ] && return 0
-  a=$(sd_branch_change_id "$base" "$approved") || return 1
-  b=$(sd_branch_change_id "$base" "$head") || return 1
+  mb_a=$(sd_git merge-base "$base" "$approved") || return 1
+  mb_h=$(sd_git merge-base "$base" "$head") || return 1
+  # Same tree counts only from the same starting point.
+  if [ "$mb_a" = "$mb_h" ] &&
+    [ "$(sd_git rev-parse "$approved^{tree}")" = "$(sd_git rev-parse "$head^{tree}")" ]; then
+    return 0
+  fi
+  a=$(sd_change_id "$mb_a" "$approved") || return 1
+  b=$(sd_change_id "$mb_h" "$head") || return 1
   [ -n "$a" ] && [ "$a" = "$b" ]
 }
 

@@ -54,9 +54,9 @@ m1=$(commit other.txt "one" "chore: Add other")
 g checkout -q -b feature
 x=$(commit app.txt "$(lines 20 '10=changed ten')" "feat: Change ten")
 x_fix=$(commit app.txt "$(lines 20 '10=changed ten' '15=fixed fifteen')" "fix: Fifteen")
-# master moves: line 7, inside the PR hunk's default 3-line context.
+# master moves: line 2, outside the PR's hunks and their 3-line context.
 g checkout -q master
-m2=$(commit app.txt "$(lines 20 '7=master seven')" "chore: Touch seven")
+m2=$(commit app.txt "$(lines 20 '2=master two')" "chore: Touch two")
 # The PR rebased onto the new master, same change.
 g checkout -q -b rebased "$x"
 g rebase -q master >/dev/null
@@ -162,7 +162,7 @@ case_ "all marks on the head, up to date" "$x_rebased" \
   "$(status "- /code-review: approved on ${x_rebased:0:7}" "- Jordan: OK on ${x_rebased:0:7} (Orca item 12)")" \
   "$(marker "$x_rebased")" "" 0 "$all3"
 
-case_ "marks on the pre-rebase head carry over (same diff, -U0 next to master's change)" "$x_rebased" \
+case_ "marks on the pre-rebase head carry over (same diff on a moved base)" "$x_rebased" \
   "$(status "- /code-review: approved on $x" "- Jordan: OK on ${x:0:9} (Orca item 12)")" \
   "$(marker "$x_rebased")" "" 0 "$all3"
 
@@ -251,6 +251,55 @@ check_sd "squash isn't the same history" 1 --history master "$x_fix" "$x_squash"
 check_sd "rebase is the same history" 0 --history master "$x_fix" "$x_fix_rebased"
 check_sd "unknown commit doesn't match" 1 master deadbeefdeadbeef "$x"
 check_sd "usage error" 2 master "$x"
+
+# Re-indenting a changed line is a change (patch-id would ignore it).
+g checkout -q -b reindent "$x"
+reindented=$(commit app.txt "$(lines 20 '10=    changed ten')" "style: Indent ten")
+check_sd "re-indenting a line doesn't match" 1 master "$x" "$reindented"
+check_sd "dedenting it back doesn't match either" 1 master "$reindented" "$x"
+
+# Adding the same line in another place is a different change (patch-id
+# ignores where a hunk sits). m2 changed line 2, so keep it.
+g checkout -q -b add-early "$m2"
+early=$(commit app.txt "$(lines 20 '5=line 5
+added' '2=master two')" "feat: Add a line")
+g checkout -q -b add-late "$m2"
+late=$(commit app.txt "$(lines 20 '16=line 16
+added' '2=master two')" "feat: Add a line")
+check_sd "the same line added elsewhere doesn't match" 1 master "$early" "$late"
+
+# Moving a line is a change: the approved commit moves line 18 to the
+# top, the head moves it to the middle.
+g checkout -q -b move-top "$m2"
+commit app.txt "$(lines 20 '1=line 18
+line 1' '18=DROP' '2=master two')" "refactor: Move eighteen" >/dev/null
+sed -i.bak '/^DROP$/d' "$w/app.txt" && rm -f "$w/app.txt.bak"
+g commit -q --amend -a --no-edit
+move_top=$(g rev-parse HEAD)
+g checkout -q -b move-mid "$m2"
+commit app.txt "$(lines 20 '12=line 18
+line 12' '18=DROP' '2=master two')" "refactor: Move eighteen" >/dev/null
+sed -i.bak '/^DROP$/d' "$w/app.txt" && rm -f "$w/app.txt.bak"
+g commit -q --amend -a --no-edit
+move_mid=$(g rev-parse HEAD)
+check_sd "a line moved elsewhere doesn't match" 1 master "$move_top" "$move_mid"
+
+# The same tree on a moved base isn't the same change: this head has x's
+# tree on top of m2, so it also undoes m2's change.
+g checkout -q -b same-tree "$m2"
+g checkout -q "$x" -- .
+g commit -q -m "feat: Change ten, undoing master"
+same_tree=$(g rev-parse HEAD)
+check_sd "same tree on a moved base doesn't match" 1 master "$x" "$same_tree"
+check_sd "same tree on the same base matches" 0 master "$x_squash" "$x_fix"
+
+# A change on the base within the hunks' context drops the match: it errs
+# towards asking again.
+g checkout -q -b near-master "$m1"
+near_master=$(commit app.txt "$(lines 20 '8=master eight')" "chore: Touch eight")
+g checkout -q -b near-rebased "$x"
+g rebase -q "$near_master" >/dev/null
+check_sd "base changing a context line doesn't match" 1 "$near_master" "$x" HEAD
 
 # A mode-only change counts as a change.
 g checkout -q -b modes "$x_rebased"
