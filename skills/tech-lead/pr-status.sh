@@ -40,6 +40,10 @@
 #                  a base branch that has .github/workflows
 #   You (merge)    everything above holds and checks pass: the user merges
 #
+# Status lines count only on the repo's own branches (not forks), in a
+# body last edited, or written, by the gh user or one of TRUSTED_USERS,
+# as Reviews Complete counts them. Other PRs are flagged.
+#
 # Labels are visible copies of the marks. A PR is flagged when the
 # agent-reviewed, jordan-reviewed or curated label disagrees with its
 # mark, and when a Status line in the mark formats can't be parsed.
@@ -77,6 +81,28 @@ base_has_workflows() {
 }
 
 me=$(gh api user --jq .login)
+# Whose body edits count: TRUSTED_USERS (space separated), else the gh user.
+trusted=${TRUSTED_USERS:-$me}
+is_trusted() {
+  local u
+  for u in $trusted; do
+    [ "$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" ] && return 0
+  done
+  return 1
+}
+
+# Who last edited each open PR's body (or wrote it, if nobody edited it),
+# as "<number> <login>" lines. gh pr list has no editor field.
+# shellcheck disable=SC2016 # GraphQL variables, not shell
+editors=$(gh api graphql --paginate -F owner='{owner}' -F name='{repo}' -f query='
+  query($owner: String!, $name: String!, $endCursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequests(states: OPEN, first: 100, after: $endCursor) {
+        nodes { number editor { login } author { login } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }' --jq '.data.repository.pullRequests.nodes[] | "\(.number) \((.editor // .author // {}).login // "")"')
 
 # Each fetch gets its own time limit (FETCH_TIMEOUT, default 90 seconds)
 # when a `timeout` command exists, so one stuck fetch can't hang the table.
@@ -118,14 +144,14 @@ mark() { if [ "$1" = 1 ]; then printf yes; else printf no; fi; }
 sep=$'\x1f'
 printf '%-6s %-6s %-8s %-6s %-6s %-7s %-6s %-14s %s\n' PR STATE CHECKS AGENT JORDAN CURATED BEHIND NEXT TITLE
 gh pr list --state open --limit 1000 \
-  --json number,title,isDraft,headRefOid,baseRefName,statusCheckRollup,body,labels |
+  --json number,title,isDraft,headRefOid,baseRefName,statusCheckRollup,body,labels,isCrossRepository |
   jq -r -L "$script_dir" 'include "status-lines"; .[] | [
       (.number | tostring),
       (if .isDraft then "draft" else "ready" end),
       # The latest run of each check, by workflow and name (or status
       # context), leaving out Reviews Complete.
       ([.statusCheckRollup[]?
-        | select((.name // .context // "") != "Reviews Complete")
+        | select((.name // .context // "") | endswith("Reviews Complete") | not)
         | {key: "\(.workflowName // "")/\(.name // .context // "")",
            at: (.startedAt // .completedAt // ""),
            s: (.conclusion // .state // "")}]
@@ -138,10 +164,22 @@ gh pr list --state open --limit 1000 \
       ([.labels[]?.name] | map(select(IN("agent-reviewed","jordan-reviewed","curated"))) | join(" ")),
       (.headRefOid | ascii_downcase),
       .baseRefName,
+      (if .isCrossRepository then "1" else "0" end),
       .title
     ] | join("\u001f")' |
   sort -n |
-  while IFS="$sep" read -r number state checks marks labels head base title; do
+  while IFS="$sep" read -r number state checks marks labels head base fork title; do
+    flag=""
+    # Status lines count only on this repo's own branches, in a body last
+    # edited (or written) by a trusted user, as Reviews Complete counts them.
+    by=$(printf '%s\n' "$editors" | awk -v n="$number" '$1 == n { print $2 }')
+    if [ "$fork" = 1 ]; then
+      marks=""
+      flag="$flag  <- fork PR: Status lines don't count"
+    elif ! is_trusted "$by"; then
+      marks=""
+      flag="$flag  <- body last edited by ${by:-unknown}: Status lines don't count"
+    fi
     fetch "+refs/heads/$base:refs/remotes/origin/$base" "refs/pull/$number/head" 2>/dev/null ||
       echo "warning: could not fetch #$number or $base from origin" >&2
     base_ref="refs/remotes/origin/$base"
@@ -158,7 +196,13 @@ gh pr list --state open --limit 1000 \
       esac
       resolve_sha "$sha"
       [ -n "$full" ] || continue
-      sd_same_diff "$base_ref" "$full" "$head" || continue
+      rc=0
+      sd_same_diff "$base_ref" "$full" "$head" || rc=$?
+      if [ "$rc" = 2 ]; then
+        flag="$flag  <- git failed comparing ${full:0:7}"
+        continue
+      fi
+      [ "$rc" = 0 ] || continue
       case "$kind" in
         review | lead) last="$kind:$verdict" ;;
         jordan) jordan=1 ;;
@@ -171,7 +215,14 @@ gh pr list --state open --limit 1000 \
     marked=$(marker_sha "$number") || marked=""
     if [ -n "$marked" ]; then
       resolve_sha "$marked"
-      [ -n "$full" ] && sd_same_history "$base_ref" "$full" "$head" && curated=1
+      if [ -n "$full" ]; then
+        rc=0
+        sd_same_history "$base_ref" "$full" "$head" || rc=$?
+        case "$rc" in
+          0) curated=1 ;;
+          2) flag="$flag  <- git failed comparing the curated ${full:0:7}" ;;
+        esac
+      fi
     fi
     behind=$(sd_git rev-list --count "$head..$base_ref" 2>/dev/null) || behind="?"
 
@@ -195,10 +246,9 @@ gh pr list --state open --limit 1000 \
       next="You (merge)"
     fi
 
-    flag=""
     case "$last" in
-      "review:changes_requested") flag="  <- changes requested" ;;
-      "review:blockers") flag="  <- blockers" ;;
+      "review:changes_requested") flag="$flag  <- changes requested" ;;
+      "review:blockers") flag="$flag  <- blockers" ;;
     esac
     [ "$unparsed" -gt 0 ] && flag="$flag  <- $unparsed unparsed Status line(s)"
     for pair in "agent-reviewed:$agent" "jordan-reviewed:$jordan" "curated:$curated"; do
