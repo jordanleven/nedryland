@@ -63,6 +63,7 @@ gh auth status >/dev/null 2>&1 || die "gh isn't logged in (gh auth login)"
 info=$(gh api "repos/$repo") || die "can't read $repo"
 default_branch=$(printf '%s' "$info" | jq -r .default_branch)
 visibility=$(printf '%s' "$info" | jq -r .visibility)
+is_admin=$(printf '%s' "$info" | jq -r '.permissions.admin // false')
 echo "$repo: $visibility, default branch $default_branch"
 
 # --- 1. Labels -----------------------------------------------------------------
@@ -97,9 +98,6 @@ else
   gh repo clone "$repo" "$work/repo" -- -q --depth 1 --branch "$default_branch" ||
     die "can't clone $repo"
   cd "$work/repo"
-  if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-    die "branch $branch exists on $repo with no open pull request; delete it or open its pull request first"
-  fi
   git switch -q -c "$branch"
   changes=""
 
@@ -108,7 +106,9 @@ else
     echo "files: $caller already there"
   else
     mkdir -p .github/workflows
-    sed "s/__DEFAULT_BRANCH__/$default_branch/" "$caller_template" >"$caller"
+    # Bash replacement, not sed: a branch name may hold any sed delimiter.
+    template_text=$(cat "$caller_template")
+    printf '%s\n' "${template_text//__DEFAULT_BRANCH__/$default_branch}" >"$caller"
     git add "$caller"
     changes="$changes- Adds \`$caller\`, the caller of the shared Review Marks workflow."$'\n'
   fi
@@ -165,6 +165,11 @@ them. Before the review runs, write "- /code-review: pending".
   if [ -z "$changes" ]; then
     echo "files: already in place"
   else
+    # Only now, when there's something to push, does a leftover branch
+    # matter.
+    if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+      die "branch $branch exists on $repo with no open pull request; delete it or open its pull request first"
+    fi
     git commit -q -m "chore: Adopt the shared review process" -m "Every repo Jordan's agents work on follows one review process: one
 OK from Jordan per pull request, then agents curate, push and mark it
 ready, and Jordan merges. Reviews Complete, from Nedryland's shared
@@ -201,6 +206,12 @@ if ! err=$(gh api "repos/$repo/contents/.github/workflows/review-marks.yml?ref=$
       ;;
     *) die "can't check for the caller on $default_branch: $err" ;;
   esac
+fi
+
+if [ "$is_admin" != true ]; then
+  me=$(gh api user --jq .login 2>/dev/null) || me="the gh user"
+  echo "required check: needs admin rights on $repo, which $me doesn't have. Ask an admin to run this again with --require."
+  exit 0
 fi
 
 if ! protection=$(gh api "repos/$repo/branches/$default_branch/protection" 2>"${TMPDIR:-/tmp}/setup-review-process.err"); then
