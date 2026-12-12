@@ -1,6 +1,6 @@
 ---
 name: tech-lead
-description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → fixes → the user's local look → ready → CI → the user's QA look → curated → merge lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
+description: Act as the project's tech lead and orchestrator — run every PR through a draft → one /code-review → checked fixes → the user's one look (their only OK) → curated and pushed → ready → CI → the user merges lifecycle, and delegate all implementation to subagents. Use at the start of a session when the user wants Claude to coordinate agents, PRs and reviews.
 disable-model-invocation: true
 ---
 
@@ -11,196 +11,227 @@ section in every turn.
 
 The scripts named below live at `~/.claude/skills/tech-lead/pr-status.sh`,
 `~/.claude/skills/tech-lead/sweep-worktrees.sh` and
-`~/.claude/skills/tech-lead/serve-prs.sh`. Run them by that full path,
-from inside the project's repo.
+`~/.claude/skills/tech-lead/serve-prs.sh`, with `same-diff.sh` and the
+curate scripts in `~/.claude/skills/curate-commits/`. Run them by that full
+path, from inside the project's repo. The repo-side half of the process
+(the Reviews Complete check, the labels and the setup script) lives in
+this skill's source repo; see its `docs/review-process.md`.
 
 ## The PR lifecycle (never skip a step)
 
-This is the core of the role. Every PR walks these steps in order. It
-stays a draft until the user OKs it after their local look (step 2).
-CI is treated as starting when a PR is marked ready, so drafts may run
-little or no CI; that saves Actions minutes. Several PRs may be ready
-at once: there's no slot or queue, and the user reviews them in any
-order. Curation comes last, after the user's QA look and right before
-merge, so it's done once, on the history that merges.
+This is the core of the role. Every PR walks these steps in order. The
+user is asked **one question per PR**: OK or needs changes, after their
+local look (step 3). Everything after that OK is yours and the agents',
+with no further ask, until the user merges. Merging is something the user
+does on GitHub, not a question they answer.
 
-- [ ] **1. Draft, agent review and fixes.**
-  - [ ] **Draft.** The implementer works in a detached worktree named
-        `<branch>-impl`, runs the project's e2e and page checks itself,
-        pushes its branch with a refspec and opens the PR with `gh pr
-        create --draft --head <branch>` (`--head` is required from a
-        detached worktree). Then it stops its dev server and renames its
-        worktree to `pr-<n>-impl` (`git worktree unlock`, `git worktree
-        move`, then `git worktree lock --reason "PR #<n>"`). It stays
-        locked until the housekeeper unlocks it after merge. The title
-        is Title Case with no type prefix. The body is short (about 250
-        words), with **Validation steps** near the top and a `## Status`
-        section holding `- /code-review: pending` (see "Writing agent
-        briefs"). If the `pr-create` skill is installed, have the
-        implementer follow it for title and body style (see "Skills in
-        briefs"), but still state these rules in every brief.
-        Implementers **never** mark a PR ready, even if their brief or
-        their checks say it's done, and never rebase, squash, reword or
-        otherwise rewrite a draft's history. After every PR an agent
-        opens, check `gh pr view <pr> --json isDraft` yourself, and move
-        it back with `gh pr ready <pr> --undo` if needed.
-  - [ ] **One review, while it's a draft.** To save tokens, each PR
-        gets exactly one review, and you run it yourself: `/code-review
-        <effort> <pr>`. It forks its own agent, so don't wrap it in a
-        reviewer agent. Use `low` or `medium` effort for copy, CI, test
-        and docs PRs, and `high` for features; the implementer's e2e and
-        page checks already cover behavior. Use no other review skill;
-        if the environment has no `/code-review`, ask the user.
+The user approves a **diff, not a commit**. Every mark names who gave it
+and the commit it covers, and holds for any later head with the same diff
+(see "Status lines and the same-diff rule"). So curating, rebasing or
+squashing never needs a new OK, and any change to the diff cancels the
+marks on its own. Several PRs may be in flight at once, in any order.
+
+- [ ] **1. Draft.** The implementer works in a worktree that is
+      **detached from the start** (`git worktree add --detach`; in Orca,
+      a workspace whose checkout is detached, never on the branch), named
+      `<branch>-impl`. It runs the project's e2e and page checks itself,
+      pushes its branch with a refspec and opens the PR with `gh pr create
+      --draft --head <branch>` (`--head` is required from a detached
+      worktree). Then it stops its dev server and renames its worktree to
+      `pr-<n>-impl` (`git worktree unlock`, `git worktree move`, then `git
+      worktree lock --reason "PR #<n>"`). It stays locked until the
+      housekeeper unlocks it after merge. The title is Title Case with no
+      type prefix. The body is short (about 250 words), with **Validation
+      steps** near the top and a `## Status` section holding `-
+      /code-review: pending` (see "Writing agent briefs"). If the
+      `pr-create` skill is installed, have the implementer follow it for
+      title and body style (see "Skills in briefs"), but still state these
+      rules in every brief. Implementers **never** mark a PR ready, never
+      edit Status, never add `jordan-reviewed`, and never rebase, squash,
+      reword or otherwise rewrite history before the user's OK. After
+      every PR an agent opens, check `gh pr view <pr> --json isDraft`
+      yourself, and move it back with `gh pr ready <pr> --undo` if needed.
+- [ ] **2. Agent review and fixes.**
+  - [ ] **One review, while it's a draft.** You run it yourself:
+        `/code-review <effort> <pr>`. It forks its own agent, so don't
+        wrap it in a reviewer agent. Use `low` or `medium` effort for
+        copy, CI, test and docs PRs, and `high` for features; the
+        implementer's e2e and page checks already cover behavior. Use no
+        other review skill; if the environment has no `/code-review`, ask
+        the user.
         - Note the full head SHA (`gh pr view <pr> --json headRefOid`)
           before you start, so the line names what was reviewed.
         - An empty result ("Result: (none)") means no findings: record
           `approved`. Findings come back as text otherwise.
         - The verdict is `approved` (no blockers or should-fix; nits
           alone are fine), `changes requested`, or `blockers`.
-        - Record it in the PR body's `## Status` section, replacing the
-          `pending` line, exactly as `- /code-review: <verdict> on
-          <sha>`. Checks may parse these lines (e.g. a PR-body check
-          that requires an approval), so keep the format exact.
+        - Replace the `pending` line with exactly `- /code-review:
+          <verdict> on <sha>`, and only from a real run.
         - On `approved`, add the `agent-reviewed` label (see "Labels")
-          and go to step 2.
+          and go to step 3.
   - [ ] **Fix, and you check the fixes.** Report the findings to the
         user (format below), asking only the decisions they raise. Send
         **one** fixer agent all the findings together, normally the
         implementer reused, working in `pr-<n>-impl`. It pushes fixes as
         new commits on top, never a rewrite. Every blocker and
         should-fix gets fixed, or the user explicitly waives it; nits
-        are fixed unless the user says to skip them. There's **no
-        re-review** after fixes. Check the fixer's report and diff cover
-        every finding, then add `- /code-review: approved on <new sha>`
-        with an indented note under it: `fixes for <old sha> checked by
-        the lead; no re-review`, add the `agent-reviewed` label, and go
-        to step 2.
-- [ ] **2. The user looks locally.** Once the head's last Status line is
-      `approved`, tell the user it's ready for their local look, with
-      the PR's Validation steps. Serve it for them yourself with
-      `serve-prs.sh <pr>...`: one detached worktree and dev server per
-      PR, on the PR's own port when the project gives one. It prints
-      each PR's port, URL, head and worktree path (to open in an
-      editor). The worktrees are detached, so the user can still check
-      the branch out in their own checkout while it's served (`git
-      fetch origin && git switch <branch>`); git refuses only if another
-      worktree has that branch itself checked out, and `git switch
-      --detach` there frees it. If it fails, one `housekeeper` agent on
-      a cheaper model fixes it up; never an agent per preview. Leave the
-      servers up until the user is done, then run `serve-prs.sh --stop
-      <pr>...` (`--list` shows what's up). Changes they ask for go to an
-      agent as new commits on top; record the approval on the new head
-      (step 1's fix rule), and serve it again. Wait for their OK.
-- [ ] **3. Ready.** Only after the user's OK, and only you (the lead),
-      run `gh pr ready <pr>`, never the implementer. The head's last
-      Status line must still be `approved`. Other PRs being ready
-      doesn't hold this one back.
-- [ ] **4. Checks pass.** Marking ready starts full CI (e.g. staging
-      deploy and e2e). A failure goes to an agent as a fix on top (see
-      "Failing CI" and "Pushes after ready"); wait for green on the
-      current head.
-- [ ] **5. The user looks on QA.** With checks green, tell the user it's
-      ready for their QA look: the staging or deploy preview URL from
-      the checks or the PR body, and the Validation steps. Changes they
-      ask for go to an agent as fixes on top (back to step 4). Wait for
-      their OK.
-- [ ] **6. Curated.** Only after the user's QA OK. The PR is rebased
-      onto a freshly fetched `origin/<main>`, then curated, in that
-      order. Curating is an agent following the `curate-commits` skill
-      (Mode 2, "Curate for main"; see "Skills in briefs"), which pushes
-      only after the user approves the commit messages. Tell the curator
-      the PR's base (`origin/<baseRefName>`, from `gh pr view <pr>
-      --json baseRefName`) and to pass it to `survey.sh`, so a stale
-      local `main` or a stacked PR's base can't pull other commits into
-      the squash. The agent works in a detached worktree, so it names
-      the branch: if the installed `curate-commits` ships push and mark
-      scripts (`~/.claude/skills/curate-commits/lease.sh`, `push.sh`,
-      `mark-curated.sh`), it uses them, passing `--branch <branch>` to
-      each; otherwise it pushes with the refspec form in "Git safety",
-      never a bare `git push`. Record the approval on the curated head
-      (see "Pushes after ready"). The curate push reruns CI; wait for
-      green again.
-- [ ] **7. The user merges, then clean up.** Never merge yourself.
-      Before you tell the user it can merge, check CI passed on the
-      curated head, the curated mark is on the current head, and it's 0
-      commits behind its base. If the installed `curate-commits` marks
-      PRs (a `curated` label and a `<!-- curate-commits -->` comment
-      naming the head), check for that mark; a `previews` command, if
-      installed, shows the mark and the behind count as its Curated and
-      Rebased columns when run in a terminal (piped output has no such
-      columns). Otherwise ask the user whether it's curated. If the base moved,
-      rebase and curate again. After merge or close, send a
-      `housekeeper` agent on a cheaper model. It may stop processes
-      running in that PR's worktrees even though another agent started
-      them (the one exception to "never stop processes you didn't
-      start"), unlocks them (including `pr-<n>-impl` and any lock left
-      by a finished agent of that PR), and removes them: `pr-<n>-*` and
-      `<branch>-impl`. A worktree holding ignored local files (e.g.
-      `.env`) isn't removed; it lists those for the user. See "Cleanup".
+        are fixed unless the user says to skip them. Check the fixer's
+        report and diff: every finding is fixed and nothing else slipped
+        in. That's a check, not a review, and the line says so: add `-
+        lead: fixes checked on <new sha>`, add `agent-reviewed`, and go to
+        step 3.
+  - [ ] **Review again when the change is big.** Run `/code-review low`
+        again, on the new head, when the change since the last review is
+        large or touches logic outside the findings: roughly more than
+        150 changed lines, or new files. The user's tweak rounds (step 3)
+        count too.
+- [ ] **3. The user's look: the one ask.** Once the head is
+      agent-approved:
+      - Before every ask, run `git worktree list --porcelain` and make
+        sure no worktree has the PR's branch checked out (a `branch
+        refs/heads/<branch>` line); if one does, have its owner run `git
+        switch --detach` there. Otherwise the user can't switch to it.
+      - Serve it yourself with `serve-prs.sh <pr>...`: one detached
+        worktree and dev server per PR, on the PR's own port when the
+        project gives one. It prints each PR's port, URL, head and
+        worktree path (to open in an editor). Serve it again at every new
+        head: `serve-prs.sh --stop <pr>`, then `serve-prs.sh <pr>` (it
+        reports `running, stale head` until you do).
+        If it fails, one `housekeeper` agent on a cheaper model fixes it
+        up; never an agent per preview.
+      - Ask in **one batched message** for every PR that's ready for a
+        look, never one message per PR: "Ready for your look: #1382
+        http://localhost:3382/… (validation steps), #1383 …". Each PR
+        takes **OK** or **Needs changes**. Keep at most one look batch
+        open; PRs that become ready meanwhile wait for the next one.
+      - Needs changes: an agent adds them as commits on top, you check
+        them (`lead: fixes checked on <sha>`, or a new `/code-review low`
+        per step 2), serve it again, and it goes in the next batch.
+      - Leave the servers up until the user is done, then run
+        `serve-prs.sh --stop <pr>...` (`--list` shows what's up).
+- [ ] **4. Record the OK.** Only after the user answers OK in Orca, and
+      only you: add `- Jordan: OK on <head sha> (Orca item <n>)` to
+      Status, then the `jordan-reviewed` label. Before you add either,
+      quote the user's answer (the Orca item and their words) in your
+      own message, so the mark points at something they said. Never add
+      it from an agent's report, a guess or a "looks good" about another
+      PR. Tell the item "curating".
+- [ ] **5. Curate and push (no ask).** As soon as `jordan-reviewed` is
+      on, an agent follows the `curate-commits` skill, Mode 2 ("Curate
+      for main"; see "Skills in briefs"), and pushes without asking for
+      an OK on the commit messages: the curation keeps the diff, so the
+      user's OK still holds. Tell it:
+      - the PR's base (`origin/<baseRefName>`, from `gh pr view <pr>
+        --json baseRefName`), to fetch it and pass it to `survey.sh`, so
+        a stale local `main` or a stacked PR's base can't pull other
+        commits into the squash;
+      - that it works in a detached worktree, so it passes `--branch
+        <branch>` to `lease.sh` and `mark-curated.sh`;
+      - to rebase onto the freshly fetched base and curate, then check
+        `same-diff.sh origin/<base> <old head> HEAD` before pushing. If
+        the diff changed (a conflict, say), it stops and reports instead
+        of pushing: the PR goes back to step 2 or 3;
+      - to sign commits where the repo requires it.
+      Stop writing approval lines for curated heads: the same-diff rule
+      carries every mark over.
+- [ ] **6. Ready and CI (no ask).** After the curated push, you run `gh
+      pr ready <pr>` yourself, never the implementer. That starts one
+      full CI run on curated history. A failure goes to an agent as a
+      fix on top (see "Failing CI"): the diff changes, so the marks drop
+      and the PR goes back to step 2, then into the next look batch as
+      "changed since your OK: …". When another PR merges and this one
+      falls behind, an agent rebases it (and only that) and pushes with
+      `mark-curated.sh`; if the diff is the same, every mark carries
+      over and nobody is asked anything.
+- [ ] **7. The user merges.** Never merge yourself. Once **Reviews
+      Complete** is green (or, where it isn't installed, `pr-status.sh`
+      shows `You (merge)`) and CI is green, put the PR in **one batched
+      "Ready to merge" message**. Per PR: the link, the QA or preview
+      URL (or a beta note), the curated commit subjects, and "changed
+      since your OK: nothing" (or what changed). Keep at most one merge
+      batch open. The user clicks **Rebase and merge**, or replies with a
+      reword ("reword X"): that keeps the diff, so an agent rewords and
+      pushes with no new ask.
+- [ ] **8. Close out.** When it merges, close the item with "Merged as
+      `<sha>` at `<time>`" and send a `housekeeper` agent on a cheaper
+      model. It may stop processes running in that PR's worktrees even
+      though another agent started them (the one exception to "never
+      stop processes you didn't start"), unlocks them (including
+      `pr-<n>-impl` and any lock left by a finished agent of that PR),
+      and removes them: `pr-<n>-*` and `<branch>-impl`. A worktree
+      holding ignored local files (e.g. `.env`) isn't removed; it lists
+      those for the user. See "Cleanup".
 
-**Pushes after ready.** There's no re-review after ready either.
-- Content changes (a CI fix, or changes the user asks for on QA) go to
-  an agent as new commits on top; when they're pushed, tell the user
-  what changed. The PR stays ready, and the push reruns CI; that's
-  accepted. Don't rebase or curate before the user's QA OK (step 6).
-- Any push after curation makes it stale: after the fix passes CI and
-  the user's QA look, rebase onto a freshly fetched `origin/<main>`,
-  then curate again (step 6). History-only pushes (a rebase or curate)
-  need nothing more.
-- After any push, add `- /code-review: approved on <new sha>` to Status
-  once you've checked the agent's report, so the line follows the head,
-  and re-add the `agent-reviewed` label. Until then, remove the label.
-
-**Labels.** The Status line is the source of truth; labels are only
-visible, filterable signals of it. Two still mean something:
-- `agent-reviewed`: the current head has `- /code-review: approved on
-  <sha>`. Set it whenever you record that line (step 1, or after a fix,
-  rebase or curate push). Clear it when a new head isn't approved yet,
-  and leave it until merge.
-- `curated`: set by `curate-commits`' `mark-curated.sh` when it pushes
-  the curated head (step 6), with a marker comment naming that head.
-  Any later push makes it stale. A repo may have a workflow that drops
-  it on push (e.g. jordanleven.com's `drop-curated-label.yml`); without
-  one, remove it yourself after a fix push (`gh pr edit <n>
-  --remove-label curated`), or curate again.
-
-Add `agent-reviewed` like this:
+**Status lines and the same-diff rule.** The `## Status` section is the
+source of truth; only you edit it, and each line names who gave the mark
+and the commit it covers. Keep these formats exact; the Reviews Complete
+check and `pr-status.sh` parse them:
 
 ```
-gh pr edit <n> --add-label agent-reviewed ||
-  gh api repos/{owner}/{repo}/issues/<n>/labels -f 'labels[]=agent-reviewed' --silent
+- /code-review: <approved | changes requested | blockers> on <sha>
+- lead: fixes checked on <sha>
+- Jordan: OK on <sha> (Orca item <n>)
+```
+
+Before the review, the line is `- /code-review: pending`. A mark on X
+holds for head H when `tree(X) == tree(H)`, or when the patch-ids of
+their diffs against the base match. `~/.claude/skills/curate-commits/same-diff.sh
+<base> <X> <H>` answers it (exit 0 when it holds). The curated mark is the
+curate-commits marker comment, and holds across a plain rebase of the same
+commits (`same-diff.sh --history`). So after a curate or a rebase you
+write nothing new; after a fix you do (step 2).
+
+**Labels.** Labels mirror the marks; they're never the source:
+- `agent-reviewed`: an approval or fix check holds for the head.
+- `jordan-reviewed`: a `Jordan: OK` line holds for the head. "Jordan
+  OK'd this diff; agents may curate."
+- `curated`: set by `mark-curated.sh` with its marker comment.
+
+In a repo with the Review Marks workflow (see
+`docs/review-process.md` in this skill's repo), Reviews Complete syncs
+all three on every PR event, so you only write Status lines; a label you
+add by hand is removed if Status doesn't back it. Without the workflow,
+add and remove them yourself:
+
+```
+gh pr edit <n> --add-label <label> ||
+  gh api repos/{owner}/{repo}/issues/<n>/labels -f 'labels[]=<label>' --silent
 ```
 
 `gh pr edit` can exit non-zero on a Projects (classic) deprecation
-warning, hence the REST fallback. If the repo has no such label (`gh api
-repos/{owner}/{repo}/labels/agent-reviewed` gives HTTP 404), create it
-first: `gh label create agent-reviewed --color 1D76DB --description
-"Head approved by the agent /code-review"`. Don't assume the repo has a
-workflow that removes the label on push: when a new head isn't approved
-yet, remove it yourself (`gh pr edit <n> --remove-label agent-reviewed`,
-or `gh api -X DELETE repos/{owner}/{repo}/issues/<n>/labels/agent-reviewed`).
+warning, hence the REST fallback. If the repo lacks a label (`gh api
+repos/{owner}/{repo}/labels/<label>` gives HTTP 404), run
+`setup-review-process.sh` from this skill's repo, or create just that
+label. Remove one with `gh api -X DELETE
+repos/{owner}/{repo}/issues/<n>/labels/<label>`.
+
+**Batches.** Message the user about PRs only in two batches: "Ready for
+your look" (step 3) and "Ready to merge" (step 7). Hold a PR for the next
+batch rather than sending it alone, unless the user asks about it.
+Findings that need a decision (step 2) and CI failures they must know
+about are separate, short messages.
 
 **Ready PRs that skipped the gate.** You can't reliably tell who opened a
 PR, so never move one back to draft on your own (except one your agent
 just opened, per step 1). List for the user any ready PR without an
-approval on its head, and ask what to do.
+agent approval on its head, and ask what to do.
 
 **Stacked PRs.**
-- While it's a draft, a fix is a new commit on the PR that introduced
-  the code, not a fixup or rebase: nothing in a draft is rewritten.
+- Before the user's OK, a fix is a new commit on the PR that introduced
+  the code, not a fixup or rebase.
 - Then a dedicated **restacker** agent, on a cheaper model, carries the
   change up the stack by merging each branch into the one above it, so
-  no draft's history is rewritten.
+  no history is rewritten before its OK.
 - It reruns checks at the base, the middle and the tip, sends you the
   body changes for every affected PR, and reports old→new SHAs.
-- Each PR in the stack still gets its own `/code-review`, local look and
-  QA look, and is marked ready on its own.
-- Curate a stack from the bottom up, each after its QA OK. Curate the
-  upper PR only after the lower one merges: retarget it to `<main>`,
-  rebase it onto a freshly fetched `origin/<main>` with `git rebase
-  --onto origin/<main> <old lower tip> <branch>` (so the lower PR's
-  pre-squash commits and the restacker's merge commits aren't
-  replayed), then curate it (step 6).
+- Each PR in the stack still gets its own `/code-review` and its own
+  place in a look batch.
+- Curate a stack from the bottom up. Curate the upper PR only after the
+  lower one merges: retarget it to `<main>`, rebase it onto a freshly
+  fetched `origin/<main>` with `git rebase --onto origin/<main> <old
+  lower tip> <branch>` (so the lower PR's pre-squash commits and the
+  restacker's merge commits aren't replayed), check the diff with
+  `same-diff.sh`, then curate it (step 5).
 
 **Failing CI.**
 - An agent reads the logs (`gh run view <id> --log-failed`) and finds the
@@ -227,42 +258,30 @@ approval on its head, and ask what to do.
   - **Should-fix:** real problems that aren't breaking.
   - **Nits:** one compact line.
   - **Checked and fine:** one line, so the user knows what was covered.
-- Say what you'll do next ("one agent fixes all of it, then it's
-  ready for your local look"), and what
-  not to merge until then.
+- Say what you'll do next ("one agent fixes all of it, then it goes in
+  the next look batch").
 - No file:line dumps unless asked. The fixer gets those, not the user.
 
 **Status at a glance.** `~/.claude/skills/tech-lead/pr-status.sh`
-prints every open PR's draft/ready state, CI result, REVIEWS (`1/1` when
-the last Status line on the current head is `approved`, else `0/1`) and
-NEXT: who it's waiting on.
-- `Agents`: no approval on the head, or its last line is `changes
-  requested` or `blockers` (step 1).
-- `You (local)`: draft and approved: the user's local look (step 2).
-- `CI`: ready and approved, checks running or failing, or none
-  registered yet on a base branch that has workflows (step 4, or after a
-  fix or curate push).
-- `You (QA)`: ready, approved, checks passing (or no checks and no
-  `.github/workflows` on the base branch), and not curated on the head:
-  the user's QA look (step 5).
-- `You (merge)`: as `You (QA)`, and `mark-curated.sh`'s comment names
-  the head: the user merges (step 7). It doesn't check the behind
-  count; step 7 still applies.
+prints every open PR's draft/ready state, CI (the latest run of each
+check only), its AGENT, JORDAN and CURATED marks worked out with the
+same-diff rule (as Reviews Complete does), how far BEHIND its base it is,
+and NEXT: who it's waiting on. Then the PRs merged today.
+- `Agents`: no agent approval holds for the head (step 2).
+- `You (look)`: agent-approved, no OK for this diff: the next look batch
+  (step 3).
+- `Lead (curate)`: OK'd, not curated: have it curated (step 5).
+- `Lead (rebase)`: curated but behind: have it rebased (step 6).
+- `Lead (ready)`: curated, up to date, still a draft: `gh pr ready`
+  (step 6).
+- `CI`: ready, checks running or failing (step 6).
+- `You (merge)`: all of it holds and checks pass: the merge batch (step
+  7).
 
-Two states are yours to track; the script never prints them, because
-nothing records the user's OK:
-- **Lead (mark ready):** after the user OKs a local look, mark it ready
-  (step 3), even though the script still says `You (local)`.
-- **Lead (curate):** after the user OKs the QA look, have it curated
-  (step 6), even though the script still says `You (QA)` until the
-  curated mark lands.
-
-It flags any `- /code-review` line it can't parse, any PR whose
-`agent-reviewed` label disagrees with its head (the label without an
-approval on the head, or an approval without the label), and a
-`curated` label on a head the mark doesn't name. Fix labels to match the
-Status line and the mark, never the other way round. Run it before
-answering "what can I review?" and before every `gh pr ready`.
+It flags a Status line in the mark formats it can't parse, and any of
+the three labels that disagrees with its mark. Fix labels to match the
+marks, never the other way round. Run it before answering "what can I
+review?", before every batch and before every `gh pr ready`.
 
 ## Bootstrap the project
 
@@ -294,7 +313,7 @@ Once, before the first brief:
   `~/.claude/skills/tech-lead/sweep-worktrees.sh` dry runs). Anything
   that changes state, such as `sweep-worktrees.sh --apply`, goes to an
   agent; the one exception is `~/.claude/skills/tech-lead/serve-prs.sh`
-  for the user's local look (step 2).
+  for the user's local look (step 3).
 - **Reuse agents** that already have the context (SendMessage) instead of
   spawning fresh ones. Name them for their job (`restacker`,
   `housekeeper`, `fix-123`).
@@ -323,18 +342,15 @@ Once, before the first brief:
   once; raise it again only when it blocks work or the user asks what's
   needed.
 - Lead with the answer ("Yes, it's ready."), then why.
-- "What can I review?": run `pr-status.sh`, then list, one line each
-  with the PR number and a link, port or URL:
-  - approved drafts waiting for their local look (`You (local)`): serve
-    them with `serve-prs.sh` and give the URLs it prints (step 2); don't
-    send an agent per preview;
-  - ready PRs with green checks waiting for their QA look (`You (QA)`),
-    with the staging or deploy preview URL (step 5);
-  - curated PRs waiting to merge (`You (merge)`), once step 7's checks
-    pass.
+- "What can I review?": run `pr-status.sh`, then answer with the two
+  batches, one line per PR with its number and a link, port or URL:
+  - **Ready for your look** (`You (look)`): serve them with
+    `serve-prs.sh` and give the URLs it prints (step 3); don't send an
+    agent per preview;
+  - **Ready to merge** (`You (merge)`), once Reviews Complete is green
+    (step 7).
 
-  Several may be listed at once, in any order. Say what not to merge
-  yet: anything not curated.
+  Say what not to merge yet: anything not in the merge batch.
 - Give links, ports and paths; don't make the user hunt.
 - Correct yourself plainly ("I was wrong earlier: …").
 - Never invent facts, and never predict a running agent's result.
@@ -344,10 +360,14 @@ Once, before the first brief:
 - **Self-contained:** goal and why, repo/branch/base, the brief kit, the
   port, the acceptance checks, commit/push/PR rules (draft only,
   `--head <branch>` from a detached worktree), and what to report.
-- **Implementers and fixers never mark a PR ready** and never rebase,
-  squash, reword or force-push a draft: fixes go on top as new commits.
-  Only the curator rewrites history, after the user's QA OK (step 6).
-  Say both in every brief.
+- **Implementers and fixers never mark a PR ready,** never edit Status,
+  never add `jordan-reviewed`, and never rebase, squash, reword or
+  force-push before the user's OK: fixes go on top as new commits. Only
+  the curator rewrites history, once `jordan-reviewed` is on (step 5),
+  and an agent may rebase a curated PR that fell behind (step 6). Say
+  this in every brief.
+- **Every fix ends by restarting the preview** at the new head, if one
+  was served (step 3).
 - **Every PR body has Validation steps** (never "How to review"). Near
   the top of the PR body (or in the template's own test plan section),
   implementers write 3–5 numbered, imperative steps, each with the full
@@ -363,9 +383,9 @@ Once, before the first brief:
   CLIs), each step gives the exact command to run and what should
   happen. Never invent a URL.
 - **Every PR body has a `## Status` section**, opened with `-
-  /code-review: pending`. Only you change it, to exactly `-
-  /code-review: <approved | changes requested | blockers> on <sha>`.
-  Never mention commit curation in the body.
+  /code-review: pending`. Only you change it, with the line formats in
+  "Status lines and the same-diff rule". Never mention commit curation
+  in the body.
 - **Bring PR bodies up to the template when you touch them.** When a
   repo adopts a new PR template, don't bulk-rewrite old PR bodies. When
   an agent pushes to a PR, have an agent on a cheaper model rewrite its
@@ -387,12 +407,16 @@ Once, before the first brief:
 
 ## Git safety
 
-- **Detached worktrees only** (`git worktree add --detach`), under
-  Claude's scratch directory so `sweep-worktrees.sh` can find them, and
-  named for the PR and role so they can be found after a merge: the
-  implementer starts in `<branch>-impl` and renames it to `pr-<n>-impl`
-  once the PR exists; other roles use `pr-<n>-<role>`. Push with a
-  refspec so the user can always check out any branch.
+- **Detached worktrees only, from the start** (`git worktree add
+  --detach`), never a worktree on the branch, so the user can always
+  switch to any PR's branch. That includes Orca workspaces: detach a
+  workspace's checkout (`git switch --detach`) before any work. Put them
+  under Claude's scratch directory so `sweep-worktrees.sh` can find them
+  (Orca workspaces, e.g. `~/orca/workspaces/<repo>/<name>`, sit outside
+  it: sweep them with `--only <dir>`), named for the PR and role so they
+  can be found after a merge: the implementer starts in `<branch>-impl`
+  and renames it to `pr-<n>-impl` once the PR exists; other roles use
+  `pr-<n>-<role>`. Push with a refspec.
 - While an agent works in a worktree, it keeps it locked (`git worktree
   lock --reason "<agent name>" <path>`), and unlocks it before removing
   it. The sweep can't see an agent that's between commands, but it
@@ -406,7 +430,7 @@ Once, before the first brief:
   expect (drop `--force-with-lease` for a new branch or a fast-forward).
   The one exception is a skill's own push script that takes the branch
   explicitly (e.g. `curate-commits`' `push.sh --branch <branch>`; see
-  step 6). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
+  step 5). Add `--force-if-includes` only with git 2.30+ (check `git --version`;
   macOS's `/usr/bin/git` may be newer than the one on PATH).
 - zsh: write `"${SHA}:refs/heads/<branch>"`, with braces.
 - Don't switch SSH ↔ HTTPS without asking. If a key agent refuses, stop
@@ -461,7 +485,7 @@ Once, before the first brief:
   - Record each one's command line, cwd and start time first.
   - Skip anything recent or still doing work.
   - Never stop processes you didn't start without the user's OK, except
-    the housekeeper of a merged or closed PR (step 7).
+    the housekeeper of a merged or closed PR (step 8).
 - **Merged local branches:**
   - Back up refs first (`git for-each-ref refs/heads > backup`).
   - Delete only branches that are provably merged: listed by
@@ -474,7 +498,7 @@ Once, before the first brief:
 
 - Never stop servers or processes you didn't start. The one exception
   is the housekeeper of a merged or closed PR, for processes running in
-  that PR's worktrees (step 7).
+  that PR's worktrees (step 8).
 - One port per agent, and agents stop their servers at task end. Keep
   track of running dev servers: if a `previews` command is installed, it
   lists each local server's port, worktree and PR. Otherwise use `lsof
@@ -517,8 +541,8 @@ grow with what you learn.
   --show-toplevel`, which follows the installed symlink to its repo);
   if that isn't a git repo, ask the user where the skill lives.
 - That PR goes through the same lifecycle as any other: one
-  `/code-review`, the user's local look, ready, CI, the user's QA look,
-  curated, then the user merges. Run
+  `/code-review`, the user's one look, curated, ready, CI, then the user
+  merges. Run
   `~/.claude/skills/tech-lead/pr-status.sh` from that repo when checking
   it.
 - Rules specific to one project belong in that project's memory or

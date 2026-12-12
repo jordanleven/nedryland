@@ -31,7 +31,7 @@ Open a pull request for the current branch.
      - /code-review: pending
      ```
 
-     Tools read review lines only under `## Status` and outside code fences, so a line elsewhere is ignored. Never fill in a verdict; the reviewer replaces that line later with `- /code-review: <approved | changes requested | blockers> on <sha>`, which checks parse.
+     Tools read review lines only under `## Status`, outside code fences and HTML comments, so a line elsewhere is ignored. Never add a mark yourself; the tech lead later replaces that line with `- /code-review: <approved | changes requested | blockers> on <sha>` and adds `- lead: fixes checked on <sha>` and `- Jordan: OK on <sha> (Orca item <n>)` lines, which checks parse.
    - Never mention commit curation in the body. If the repo's curate-commits skill marks curated PRs (e.g. with a label or comment), that's where it's tracked.
 
 4. **Push the branch,** so the remote has every local commit. If you're on the default branch, stop and ask: a PR needs its own branch.
