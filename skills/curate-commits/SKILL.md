@@ -12,7 +12,7 @@ Start by asking the user which mode to use, unless your brief already names one:
 
 Wait for the user's answer, then follow the instructions for that mode below.
 
-**When the PR has the `jordan-reviewed` label,** the user has already OK'd its diff, and that OK covers any history with the same diff. In Mode 2, curate and push straight away: don't wait for approval of the plan or the commit messages (see [With jordan-reviewed](#with-jordan-reviewed)). Without the label, every approval below still applies.
+**When the PR has the `jordan-reviewed` label,** the user may already have OK'd its diff. First check that the OK covers the current head: take the SHA from the newest `- Jordan: OK on <sha> (Orca item <n>)` line in the PR body's `## Status` section, and run `~/.claude/skills/curate-commits/same-diff.sh origin/<base> <that sha> HEAD` (fetch the SHA first if you don't have it). Only if it exits 0 does the OK cover this diff: then, in Mode 2, curate and push straight away, without waiting for approval of the plan or the commit messages (see [With jordan-reviewed](#with-jordan-reviewed)). If there's no such line, or it exits non-zero, the label is stale: ask, as if it weren't there. Without the label, every approval below still applies.
 
 Both modes use scripts bundled with this skill in `~/.claude/skills/curate-commits/`. Run them from the repo being curated. If HEAD is detached, pass the branch being curated as `--branch <name>` to `lease.sh`, `push.sh` and `mark-curated.sh` (see [Pushing safely](#pushing-safely)).
 
@@ -259,7 +259,8 @@ After curating, output a summary of the final commit list (one line per commit) 
 
 The tech lead adds `jordan-reviewed` only after the user OK'd the PR's diff. That OK is for the change, not the commits, so in Mode 2:
 
-- skip the questions: don't ask for the mode (it's Mode 2), the plan, or the commit messages;
+- check the label first: `same-diff.sh` must say the `Jordan: OK` line's SHA has the same diff as the head you start from; otherwise ask as usual;
+- then skip the questions: don't ask for the mode (it's Mode 2), the plan, or the commit messages;
 - still list every commit and what happened to it in your summary (step 6), and still never drop a commit silently;
 - push only if `same-diff.sh` says the diff is unchanged (step 5);
 - the same goes for a later rebase of a curated PR that fell behind: rebase onto the fresh base, check `same-diff.sh`, then push with `mark-curated.sh`.
