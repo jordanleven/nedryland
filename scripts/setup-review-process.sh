@@ -13,13 +13,16 @@
 #      Nedryland's shared Review Marks workflow, rechecking open pull
 #      requests on a push to the default branch or to any branch the
 #      repo's other workflows take pull requests into;
-#    - adds a `## Status` section to the PR template (or creates one);
+#    - adds `## Needs your call` and `## Status` sections to the PR
+#      template (or creates one with both);
 #    - removes .github/workflows/drop-curated-label.yml, which Review
 #      Marks replaces (the two would fight over the curated label).
 #    Nothing changes if the files are already in place or the pull
 #    request is already open. It warns about what it leaves for a hand
 #    edit: a `## Status` section that doesn't describe the review marks,
-#    and other workflows that check a /code-review approval themselves.
+#    a template with a `## Status` section but no `## Needs your call`
+#    one, and other workflows that check a /code-review approval
+#    themselves.
 # 3. Offers to make "Review Marks / Reviews Complete" a required check on
 #    the default branch, once the caller is on it (requiring it before
 #    would block every pull request, the setup one included). That needs
@@ -30,6 +33,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 caller_template="$here/../docs/review-marks-caller.yml"
+status_lib="$here/../skills/tech-lead"
 branch=review-process
 check_context="Review Marks / Reviews Complete"
 
@@ -63,6 +67,7 @@ case "$repo" in */*) ;; *) usage ;; esac
 command -v jq >/dev/null || die "jq is required"
 gh auth status >/dev/null 2>&1 || die "gh isn't logged in (gh auth login)"
 [ -f "$caller_template" ] || die "missing $caller_template"
+[ -f "$status_lib/status-lines.jq" ] || die "missing $status_lib/status-lines.jq"
 
 info=$(gh api "repos/$repo") || die "can't read $repo"
 default_branch=$(printf '%s' "$info" | jq -r .default_branch)
@@ -214,6 +219,18 @@ them. Before the review runs, write "- /code-review: pending".
 
 - /code-review: pending'
 
+  needs_section='## Needs your call
+<!--
+Questions for Jordan, one checkbox each:
+- [ ] <question>
+When he answers, the tech lead ticks the box and appends his answer:
+- [x] <question> Jordan: <answer>
+Reviews Complete fails while any box here is unticked. With nothing
+open, write "None.".
+-->
+
+None.'
+
   # Every PR template GitHub would offer.
   templates=$(find . -maxdepth 3 -type f -not -path './.git/*' \
     \( -ipath './pull_request_template.md' -o -ipath './.github/pull_request_template.md' \
@@ -223,11 +240,15 @@ them. Before the review runs, write "- /code-review: pending".
     templates=./.github/pull_request_template.md
     mkdir -p .github
     printf '%s\n' "<!-- What changed and why. -->" "" "## Validation steps" "" "1. " "" >"$templates"
-    printf '%s\n' "$status_section" >>"$templates"
+    printf '%s\n\n%s\n' "$needs_section" "$status_section" >>"$templates"
     git add "$templates"
-    changes="$changes- Adds a PR template with a \`## Status\` section."$'\n'
+    changes="$changes- Adds a PR template with \`## Needs your call\` and \`## Status\` sections."$'\n'
   else
     while IFS= read -r template; do
+      # Read as Reviews Complete reads it: a heading in a code fence or
+      # an HTML comment isn't one.
+      has_needs=$(jq -Rs -L "$status_lib" 'include "status-lines"; has_needs_your_call' "$template") ||
+        die "can't read ${template#./}"
       if grep -Eiq '^##[[:space:]]+Status[[:space:]]*$' "$template"; then
         # Up to date only when the section names the lead's and Jordan's
         # marks; an older one may still say to re-stamp the approval on
@@ -242,11 +263,24 @@ them. Before the review runs, write "- /code-review: pending".
           echo "warning: ${template#./} has a ## Status section without the review marks; update it by hand (docs/review-process.md)" >&2
           hand_edits="$hand_edits- Update the \`## Status\` section of \`${template#./}\` to describe the review marks (\`- lead: fixes checked on\`, \`- Jordan: OK on\`) and the same-diff rule."$'\n'
         fi
+        # A Needs your call section goes above Status, among the repo's
+        # own sections, so it's left for a hand edit too.
+        if $has_needs; then
+          echo "files: ${template#./} already has a ## Needs your call section"
+        else
+          echo "warning: ${template#./} has no ## Needs your call section; add one above ## Status by hand (docs/review-process.md)" >&2
+          hand_edits="$hand_edits- Add a \`## Needs your call\` section above \`## Status\` in \`${template#./}\`: one \`- [ ] <question>\` box per open question, ticked with \`- [x] <question> Jordan: <answer>\` once answered, or \`None.\`. Reviews Complete fails while a box is unticked."$'\n'
+        fi
         continue
       fi
-      printf '\n%s\n' "$status_section" >>"$template"
+      if $has_needs; then
+        printf '\n%s\n' "$status_section" >>"$template"
+        changes="$changes- Adds a \`## Status\` section to \`${template#./}\`."$'\n'
+      else
+        printf '\n%s\n\n%s\n' "$needs_section" "$status_section" >>"$template"
+        changes="$changes- Adds \`## Needs your call\` and \`## Status\` sections to \`${template#./}\`."$'\n'
+      fi
       git add "$template"
-      changes="$changes- Adds a \`## Status\` section to \`${template#./}\`."$'\n'
     done <<<"$templates"
   fi
 
@@ -305,6 +339,8 @@ Review Marks workflow, checks the marks and keeps the labels in step."
       echo
       echo "1. Read \`.github/workflows/review-marks.yml\`: it only calls \`jordanleven/nedryland/.github/workflows/review-marks.yml@main\`."
       echo "2. After merging, open any pull request: the **Review Marks / Reviews Complete** check runs and reports its marks in the job summary."
+      echo
+      echo "$needs_section"
       echo
       echo "$status_section"
     } >"$body"

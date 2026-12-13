@@ -7,8 +7,9 @@ name: 'Review Marks'
 # On pull_request_target, Reviews Complete works out the pull request's
 # agent-reviewed, jordan-reviewed and curated marks from its `## Status`
 # lines and curate-commits marker, using the same-diff rule, syncs the
-# labels to them, and passes only when all three hold for the head and
-# it's 0 commits behind its base. See .github/review-marks/review-marks.sh.
+# labels to them, and passes only when all three hold for the head, no
+# `- [ ]` question is left unticked under `## Needs your call`, and it's 0
+# commits behind its base. See .github/review-marks/review-marks.sh.
 #
 # On a push to a base branch, Recheck Open PRs re-runs Reviews Complete on
 # the open pull requests into it, so none stays green while it's behind.

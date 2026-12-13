@@ -16,6 +16,9 @@
 #            a commit whose history the head keeps (the same commits,
 #            rebased)
 #   BEHIND   commits on the base the head doesn't have
+#   ASK      unticked `- [ ] <question>` boxes under `## Needs your call`:
+#            questions the user hasn't answered, which hold Reviews
+#            Complete back
 # A line holds for the head under the same-diff rule
 # (../curate-commits/same-diff.sh): the same tree, or the same change
 # against the base, so a rebase or a squash keeps it and any edit to the
@@ -38,7 +41,10 @@
 #   Lead (ready)   curated and up to date, still a draft: `gh pr ready`
 #   CI             ready, checks running or failing, or none registered on
 #                  a base branch that has .github/workflows
-#   You (merge)    everything above holds and checks pass: the user merges
+#   You (answer)   everything above holds, but a question under Needs your
+#                  call is open
+#   You (merge)    everything above holds, checks pass and no question is
+#                  open: the user merges
 #
 # Status lines count only on the repo's own branches (not forks), in a
 # body last edited, or written, by the gh user or one of TRUSTED_USERS,
@@ -142,7 +148,7 @@ mark() { if [ "$1" = 1 ]; then printf yes; else printf no; fi; }
 # Marks travel as kind:verdict:sha items separated by spaces, with the
 # verdict's own spaces as "_".
 sep=$'\x1f'
-printf '%-6s %-6s %-8s %-6s %-6s %-7s %-6s %-14s %s\n' PR STATE CHECKS AGENT JORDAN CURATED BEHIND NEXT TITLE
+printf '%-6s %-6s %-8s %-6s %-6s %-7s %-6s %-4s %-14s %s\n' PR STATE CHECKS AGENT JORDAN CURATED BEHIND ASK NEXT TITLE
 gh pr list --state open --limit 1000 \
   --json number,title,isDraft,headRefOid,baseRefName,statusCheckRollup,body,labels,isCrossRepository |
   jq -r -L "$script_dir" 'include "status-lines"; .[] | [
@@ -161,6 +167,8 @@ gh pr list --state open --limit 1000 \
           elif ($s | map(IN("","PENDING","EXPECTED","IN_PROGRESS","QUEUED","WAITING","REQUESTED")) | any) then "running"
           else "pass" end),
       (.body | status_marks | map("\(.[0]):\(.[1] | gsub(" "; "_")):\(.[2])") | join(" ")),
+      # Open questions count whoever edited the body, as in Reviews Complete.
+      (.body | open_questions | length | tostring),
       ([.labels[]?.name] | map(select(IN("agent-reviewed","jordan-reviewed","curated"))) | join(" ")),
       (.headRefOid | ascii_downcase),
       .baseRefName,
@@ -168,7 +176,7 @@ gh pr list --state open --limit 1000 \
       .title
     ] | join("\u001f")' |
   sort -n |
-  while IFS="$sep" read -r number state checks marks labels head base fork title; do
+  while IFS="$sep" read -r number state checks marks asks labels head base fork title; do
     flag=""
     # Status lines count only on this repo's own branches, in a body last
     # edited (or written) by a trusted user, as Reviews Complete counts them.
@@ -242,6 +250,8 @@ gh pr list --state open --limit 1000 \
       next="Lead (ready)"
     elif [ "$green" = 0 ]; then
       next="CI"
+    elif [ "$asks" != 0 ]; then
+      next="You (answer)"
     else
       next="You (merge)"
     fi
@@ -261,8 +271,8 @@ gh pr list --state open --limit 1000 \
         flag="$flag  <- $label mark, but no label"
       fi
     done
-    printf '%-6s %-6s %-8s %-6s %-6s %-7s %-6s %-14s %s%s\n' "#$number" "$state" "$checks" \
-      "$(mark "$agent")" "$(mark "$jordan")" "$(mark "$curated")" "$behind" "$next" "$title" "$flag"
+    printf '%-6s %-6s %-8s %-6s %-6s %-7s %-6s %-4s %-14s %s%s\n' "#$number" "$state" "$checks" \
+      "$(mark "$agent")" "$(mark "$jordan")" "$(mark "$curated")" "$behind" "$asks" "$next" "$title" "$flag"
   done
 
 today=$(date +%Y-%m-%d)

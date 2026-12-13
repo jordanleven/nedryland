@@ -129,6 +129,7 @@ export PATH="$bin:$PATH" ORIGIN="$origin"
 pass=0
 failed=0
 
+# Set WANT_OUT to a string the script's output must hold.
 # case <name> <head> <body> <comments-json> <labels-csv> <expected exit> <expected label calls> [author] [editor]
 case_() {
   local name=$1 head=$2 body=$3 comments=$4 labels=$5 want_exit=$6 want_labels=$7
@@ -154,12 +155,18 @@ case_() {
     GH_TOKEN='' bash "$script" 2>&1)
   got_exit=$?
   got_labels=$(sort "$MOCK/labels" | paste -sd, -)
-  if [ "$got_exit" = "$want_exit" ] && [ "$got_labels" = "$want_labels" ]; then
+  local out_ok=true
+  if [ -n "${WANT_OUT:-}" ] && ! printf '%s\n' "$out" | grep -qF -- "$WANT_OUT"; then
+    out_ok=false
+  fi
+  if [ "$got_exit" = "$want_exit" ] && [ "$got_labels" = "$want_labels" ] && $out_ok; then
     pass=$((pass + 1))
     echo "ok   $name"
   else
     failed=$((failed + 1))
-    echo "FAIL $name: exit $got_exit (want $want_exit), labels '$got_labels' (want '$want_labels')"
+    local want_out=""
+    [ -z "${WANT_OUT:-}" ] || want_out=", output holding \"$WANT_OUT\""
+    echo "FAIL $name: exit $got_exit (want $want_exit), labels '$got_labels' (want '$want_labels')$want_out"
     printf '%s\n' "$out" | sed 's/^/     | /'
   fi
 }
@@ -240,6 +247,49 @@ case_ "a body last edited by someone untrusted counts for nothing" "$x_rebased" 
 case_ "an unknown SHA doesn't count, and isn't an error" "$x_rebased" \
   "$(status "- /code-review: approved on $lost" "- Jordan: OK on $x_rebased (Orca item 1)")" \
   "$(marker "$x_rebased")" "" 1 "add curated,add jordan-reviewed"
+
+# --- Needs your call -----------------------------------------------------------
+
+calls() { # lines... : a Needs your call section, then a complete Status
+  printf 'Lede.\n\n## Validation steps\n\n- [ ] A box in another section.\n\n%s\n\n' "${NEEDS_HEADING:-## Needs your call}"
+  printf '%s\n' "$@"
+  printf '\n## Status\n\n- /code-review: approved on %s\n- Jordan: OK on %s (Orca item 1)\n' "$x_rebased" "$x_rebased"
+}
+
+WANT_OUT='open question(s) in Needs your call ("Ship it on Friday?"; "Keep the old flag?")' \
+  case_ "unticked questions fail, naming them, while the marks still sync" "$x_rebased" \
+  "$(calls "- [ ] Ship it on Friday?" "- [x] Use blue? Jordan: yes" "- [ ] Keep the old flag?")" \
+  "$(marker "$x_rebased")" "" 1 "$all3"
+
+case_ "ticked questions with Jordan's answers pass" "$x_rebased" \
+  "$(calls "- [x] Ship it on Friday? Jordan: Monday instead" "- [X] Keep the old flag? Jordan: no")" \
+  "$(marker "$x_rebased")" "" 0 "$all3"
+
+case_ "None. passes" "$x_rebased" "$(calls "None.")" "$(marker "$x_rebased")" "" 0 "$all3"
+
+case_ "plain sub-bullets under a ticked question pass" "$x_rebased" \
+  "$(calls "- [x] Which port? Jordan: 3000" "  - context: 3000 is the default" "    - more context")" \
+  "$(marker "$x_rebased")" "" 0 "$all3"
+
+WANT_OUT='("Which port for staging?")' \
+  case_ "an unticked box nested under a ticked one fails" "$x_rebased" \
+  "$(calls "- [x] Which port? Jordan: 3000" "  - [ ] Which port for staging?")" \
+  "$(marker "$x_rebased")" "" 1 "$all3"
+
+# shellcheck disable=SC2016 # literal backticks, not expansions
+WANT_OUT='("Use \"beta\" toggle?"; "Drop `<!--` handling?"; "Keep the old flag?"; "Rename it?")' \
+  case_ "a near-miss heading, inline code, quotes and blockquotes still count" "$x_rebased" \
+  "$(NEEDS_HEADING="### Needs your call (3):" calls '- [ ] Use "beta" toggle?' '- [ ] Drop `<!--` handling?' \
+    "- [ ] Keep the old flag?" "> - [ ] Rename it?")" \
+  "$(marker "$x_rebased")" "" 1 "$all3"
+
+case_ "boxes in other sections, comments and code fences don't count" "$x_rebased" \
+  "$(calls "None." "<!-- - [ ] <question> -->" '```' "- [ ] fenced" '```')" \
+  "$(marker "$x_rebased")" "" 0 "$all3"
+
+WANT_OUT='("Rename it?")' \
+  case_ "a question counts in a body edited by someone untrusted" "$x_rebased" \
+  "$(calls "- [ ] Rename it?")" "$(marker "$x_rebased")" "" 1 "add curated" jordanleven mallory
 
 case_ "Dependabot passes untouched" "$x" "Bumps a thing." "[]" "" 0 "" "dependabot"
 
@@ -334,6 +384,13 @@ printf '%s' "$caller" | grep -qF "branches: [ 'release/2026' ]"
 setup_check "a branch name with a slash lands in the caller" $?
 printf '%s' "$setup_out" | grep -q "needs admin rights on o/r, which tester doesn't have"
 setup_check "missing admin rights are named" $?
+template=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/pull_request_template.md 2>/dev/null)
+printf '%s' "$template" | grep -qx '## Needs your call' &&
+  printf '%s' "$template" | grep -qxF -- '- [ ] <question>' &&
+  printf '%s' "$template" | grep -qxF -- '- [x] <question> Jordan: <answer>' &&
+  [ "$(printf '%s' "$template" | awk '/^## /' | paste -sd, -)" = "## Validation steps,## Needs your call,## Status" ] &&
+  [ "$(printf '%s' "$template" | jq -Rsc -L "$here/../../skills/tech-lead" 'include "status-lines"; open_questions')" = "[]" ]
+setup_check "a new template has a Needs your call section above Status, with no open box" $?
 
 # Files already in place on the default branch, with a leftover
 # review-process branch: nothing to push, so the leftover doesn't matter.
@@ -376,7 +433,10 @@ on:
 # Needs "- /code-review: approved on <head sha>".
 jobs: {}
 YML
-printf '%s\n' "## Status" "<!-- - /code-review: approved on <sha>; re-stamp it on every head -->" "" "## Checks" >"$s/.github/pull_request_template.md"
+# An example heading in a comment isn't a Needs your call section.
+printf '%s\n' "<!--" "## Needs your call" "-->" "## Status" "<!-- - /code-review: approved on <sha>; re-stamp it on every head -->" "" "## Checks" >"$s/.github/pull_request_template.md"
+mkdir -p "$s/.github/PULL_REQUEST_TEMPLATE"
+printf '%s\n' "## What changed" >"$s/.github/PULL_REQUEST_TEMPLATE/feature.md"
 git -C "$s" add .
 git -C "$s" commit -q -m "chore: Start"
 git -C "$s" push -q "$SETUP_ORIGIN" main
@@ -394,6 +454,16 @@ setup_check "a workflow's own approval check is flagged" $?
 grep -q "Left for a hand edit" "$SETUP_BODY" && grep -qF ".github/workflows/body.yml" "$SETUP_BODY" &&
   grep -qF ".github/pull_request_template.md" "$SETUP_BODY"
 setup_check "the pull request lists what's left for a hand edit" $?
+printf '%s' "$setup_out" | grep -q "warning: .github/pull_request_template.md has no ## Needs your call section" &&
+  grep -qF "Add a \`## Needs your call\` section above \`## Status\` in \`.github/pull_request_template.md\`" "$SETUP_BODY"
+setup_check "a Status section without Needs your call is flagged" $?
+feature=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/PULL_REQUEST_TEMPLATE/feature.md 2>/dev/null)
+sections=$(printf '%s' "$feature" | awk '/^## /' | paste -sd, -)
+printf '%s\n' "$sections" | grep -qxF "## What changed,## Needs your call,## Status"
+setup_check "a template without Status gets Needs your call and Status" $?
+[ "$(awk '/^## /' "$SETUP_BODY" | paste -sd, -)" = "## Validation steps,## Needs your call,## Status" ] &&
+  grep -qx 'None.' "$SETUP_BODY"
+setup_check "the setup pull request says None. under Needs your call" $?
 
 # A caller set up before it covered every base: flagged, not rewritten,
 # with no pull request to list it in.

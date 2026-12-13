@@ -32,6 +32,13 @@ Open a pull request for the current branch.
      ```
 
      Tools read review lines only under `## Status`, outside code fences and HTML comments, so a line elsewhere is ignored. Never add a mark yourself; the tech lead later replaces that line with `- /code-review: <approved | changes requested | blockers> on <sha>` and adds `- lead: fixes checked on <sha>` and `- Jordan: OK on <sha> (Orca item <n>)` lines, which checks parse.
+   - Put a `## Needs your call` section just above `## Status` (keep the template's own if it has one). Each open question for the user is a checkbox, `- [ ] <question>`, one per line; with none, write `None.`. Ask only what you couldn't decide yourself. Never tick a box: the tech lead ticks it and appends the answer (`- [x] <question> Jordan: <answer>`) once the user answers, and the Reviews Complete check fails while any box there is unticked. Boxes elsewhere in the body (e.g. in Validation steps) don't count as questions.
+
+     ```
+     ## Needs your call
+
+     - [ ] Keep the old flag for one release?
+     ```
    - Never mention commit curation in the body. If the repo's curate-commits skill marks curated PRs (e.g. with a label or comment), that's where it's tracked.
 
 4. **Push the branch,** so the remote has every local commit. If you're on the default branch, stop and ask: a PR needs its own branch.

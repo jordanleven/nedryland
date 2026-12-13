@@ -24,6 +24,29 @@ gave it and the commit it covers. Only the lead writes them:
 
 The curated mark is the curate-commits marker comment (`<!-- curate-commits -->`).
 
+## Needs your call
+
+Questions for Jordan live in the PR body's `## Needs your call` section,
+above `## Status`, one checkbox each. Agents write them; when Jordan
+answers, the lead ticks the box and appends his answer:
+
+```
+## Needs your call
+
+- [ ] Keep the old flag for one release?
+- [x] Ship behind the beta toggle? Jordan: yes, beta only
+```
+
+With nothing open, the section says `None.`. Reviews Complete fails while
+any `- [ ]` box in it is unticked, and names the open questions. A box at
+any depth counts, as does one in a numbered list or a blockquote; plain
+sub-bullets, ticked boxes, boxes in other sections (such as Validation
+steps), and anything in a code fence or HTML comment don't. So a near
+miss can't hide a question, the heading counts at any level and with
+text after it (`### Needs your call (2)`). A PR without the section has
+no open questions. Unlike Status lines, boxes count whoever last
+edited the body: a box can only hold the check back.
+
 **Same-diff rule.** A mark on commit X holds for head H when their diffs
 against the base are the same: `tree(X) == tree(H)` with the same merge
 base, or the same text of `git diff -U3 --full-index --binary
@@ -50,7 +73,8 @@ Complete**:
 - works out the three marks from Status and the marker comment, with the
   same-diff rule, and syncs the labels to them;
 - passes only when the head is agent-approved, Jordan-OK'd, curated and 0
-  commits behind the base;
+  commits behind the base, and no question under `## Needs your call` is
+  unticked;
 - fails closed on any API or git error, and drops the mark labels;
 - counts Status lines only when the body was last edited by a trusted user
   (the repo owner by default; the `trusted-users` input adds more, e.g. a
@@ -68,8 +92,9 @@ scripts/setup-review-process.sh <owner/repo>
 1. It creates the three labels.
 2. It opens a draft PR on branch `review-process` that adds
    `.github/workflows/review-marks.yml` (the caller, from
-   `docs/review-marks-caller.yml`), adds a `## Status` section to the PR
-   template (or creates a template), and removes `drop-curated-label.yml`,
+   `docs/review-marks-caller.yml`), adds `## Needs your call` and
+   `## Status` sections to the PR template (or creates a template with
+   both), and removes `drop-curated-label.yml`,
    which Reviews Complete replaces. The caller rechecks open PRs on a
    push to the default branch and to every base in the `branches:`
    filters of the repo's `pull_request` and `pull_request_target`
@@ -78,7 +103,9 @@ scripts/setup-review-process.sh <owner/repo>
    runners ship it). It leaves a few things for a hand edit, warns about
    them and lists them in the PR (or on its own output, when there's no
    PR to open): a template whose `## Status` section doesn't name the
-   `lead:` and `Jordan:` marks (its other lines are the repo's own), any
+   `lead:` and `Jordan:` marks (its other lines are the repo's own), a
+   template with a `## Status` section but no `## Needs your call` one
+   (the new section goes above Status, among the repo's own), any
    other workflow that checks a `/code-review: approved` mark itself,
    and an existing caller that misses a base.
 3. Review and merge that PR like any other.

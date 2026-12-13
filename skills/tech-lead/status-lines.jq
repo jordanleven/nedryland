@@ -23,17 +23,41 @@
 # heading, and never inside fenced code or an HTML comment (where PR
 # templates keep their instructions). A fence closes only on the same
 # character, repeated at least as often as it opened.
+#
+# open_questions, given the body as a string, gives an array of the
+# unticked questions under a `Needs your call` heading, read by the same
+# rules: the text of each `- [ ] <question>` line (any list marker, at
+# any depth, in a blockquote too, so a nested box counts). A ticked
+# `- [x]` line, a plain sub-bullet and `None.` aren't open; a body
+# without the section has none. So that a near miss can't hide a
+# question, the heading may be at any level from 1 to 6 and have text
+# after it (`## Needs your call (2)`); the section runs to the next `#`
+# or `##` heading.
+#
+# has_needs_your_call, given the body as a string, is whether it has
+# that heading outside code fences and HTML comments.
+#
+# An inline code span is literal, so a `<!--` inside one doesn't open a
+# comment.
 
 # A line outside a comment, with its complete comments removed: the text
 # left, and whether a comment opens and stays open at its end.
 def _strip_html:
-  gsub("<!--.*?-->"; "") as $s
+  gsub("(?<c>`+[^`]*?`+)"; .c | gsub("<!--"; "\u0001"))
+  | gsub("<!--.*?-->"; "") as $s
   | if ($s | test("<!--")) then {text: ($s | sub("<!--.*$"; "")), open: true}
-    else {text: $s, open: false} end;
+    else {text: $s, open: false} end
+  | .text |= gsub("\u0001"; "<!--");
 
-def _status_body_lines:
+# The heading lines that open a section, as regexes, matched in any case.
+def _status_heading: "^##\\s+Status\\s*$";
+def _needs_heading: "^#{1,6}\\s+Needs your call\\b";
+
+# A section's state: the lines under a heading matching $start, as above,
+# and whether such a heading was seen.
+def _section($start):
   gsub("\r"; "") | split("\n")
-  | reduce .[] as $l ({in: false, fence: null, html: false, lines: []};
+  | reduce .[] as $l ({in: false, seen: false, fence: null, html: false, lines: []};
       if .fence != null then
         (($l | capture("^ {0,3}(?<f>`+|~+)\\s*$") | .f) // "") as $f
         | .fence as $open
@@ -49,14 +73,17 @@ def _status_body_lines:
       elif ($l | test("^ {0,3}(```|~~~)")) then
         ($l | capture("^ {0,3}(?<f>`+|~+)") | .f) as $f
         | .fence = {c: $f[0:1], n: ($f | length)}
+      elif ($l | test($start; "i")) then
+        .in = true | .seen = true
       elif ($l | test("^#{1,2}(\\s|$)")) then
-        .in = ($l | test("^##\\s+Status\\s*$"; "i"))
+        .in = false
       else
         ($l | _strip_html) as $r
         | .html = $r.open
         | if .in then .lines += [$r.text] else . end
-      end)
-  | .lines[];
+      end);
+
+def _section_lines($start): _section($start) | .lines[];
 
 def _status_mark:
   (capture("^\\s*[-*+]\\s*/code-review( \\(agent [^)]+\\))?: (?<v>approved|changes requested|blockers) on (?<sha>[0-9a-fA-F]{7,40})\\.?\\s*$"; "i")
@@ -70,4 +97,12 @@ def _status_mark:
      else empty end);
 
 def status_marks:
-  [(. // "") | _status_body_lines | _status_mark];
+  [(. // "") | _section_lines(_status_heading) | _status_mark];
+
+def open_questions:
+  [(. // "") | _section_lines(_needs_heading)
+   | capture("^\\s*(?:>\\s*)*(?:[-*+]|[0-9]+[.)])\\s+\\[ \\]\\s*(?<q>.*?)\\s*$") | .q
+   | if . == "" then "(blank question)" else . end];
+
+def has_needs_your_call:
+  (. // "") | _section(_needs_heading) | .seen;

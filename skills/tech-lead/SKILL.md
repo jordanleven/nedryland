@@ -42,8 +42,9 @@ marks on its own. Several PRs may be in flight at once, in any order.
       worktree lock --reason "PR #<n>"`). It stays locked until the
       housekeeper unlocks it after merge. The title is Title Case with no
       type prefix. The body is short (about 250 words), with **Validation
-      steps** near the top and a `## Status` section holding `-
-      /code-review: pending` (see "Writing agent briefs"). If the
+      steps** near the top, a `## Needs your call` section (see "Open
+      questions") and a `## Status` section holding `- /code-review:
+      pending` (see "Writing agent briefs"). If the
       `pr-create` skill is installed, have the implementer follow it for
       title and body style (see "Skills in briefs"), but still state these
       rules in every brief. Implementers **never** mark a PR ready, never
@@ -145,7 +146,8 @@ marks on its own. Several PRs may be in flight at once, in any order.
       over and nobody is asked anything.
 - [ ] **7. The user merges.** Never merge yourself. Once **Reviews
       Complete** is green (or, where it isn't installed, `pr-status.sh`
-      shows `You (merge)`) and CI is green, put the PR in **one batched
+      shows `You (merge)`; `You (answer)` means a question under Needs
+      your call is still open) and CI is green, put the PR in **one batched
       "Ready to merge" message**. Per PR: the link, the QA or preview
       URL (or a beta note), the curated commit subjects, and "changed
       since your OK: nothing" (or what changed). Keep at most one merge
@@ -182,6 +184,24 @@ when git failed). The curated mark is the
 curate-commits marker comment, and holds across a plain rebase of the same
 commits (`same-diff.sh --history`). So after a curate or a rebase you
 write nothing new; after a fix you do (step 2).
+
+**Open questions.** Questions for the user live in the PR body's `##
+Needs your call` section, just above `## Status`, one checkbox each:
+
+```
+- [ ] <question>
+- [x] <question> Jordan: <answer>
+```
+
+Agents write questions as unticked boxes: the implementer in the body it
+opens the PR with, and any later agent by sending you the box to add.
+With nothing open, the section says `None.`. Ask the user each open
+question (in a batch or a decision message), and when they answer in
+Orca, you tick the box and append their answer as above, quoting their
+words; never tick one from an agent's report or a guess. Reviews
+Complete fails while any box there is unticked, and `pr-status.sh` shows
+the count under ASK. Boxes in other sections, code fences and HTML
+comments don't count; nested boxes do.
 
 **Labels.** Labels mirror the marks; they're never the source:
 - `agent-reviewed`: an approval or fix check holds for the head.
@@ -384,6 +404,10 @@ Once, before the first brief:
   deploy URL, when there is one. For projects without pages (libraries,
   CLIs), each step gives the exact command to run and what should
   happen. Never invent a URL.
+- **Every PR body has a `## Needs your call` section** above Status:
+  each open question as a `- [ ] <question>` box, or `None.`. Agents
+  never tick a box; only you do, once the user answers (see "Open
+  questions"). Say this in every brief.
 - **Every PR body has a `## Status` section**, opened with `-
   /code-review: pending`. Only you change it, with the line formats in
   "Status lines and the same-diff rule". Never mention commit curation

@@ -38,8 +38,15 @@
 # (under `## Status`, outside code fences and HTML comments), and count
 # only in a body last edited (or written) by a trusted user.
 #
-# Reviews Complete passes only when all three marks hold and H is 0
-# commits behind the base. Exit status: 0 pass, 1 incomplete, 2 error.
+# Open questions: each unticked `- [ ] <question>` box under the body's
+# `## Needs your call` section (read by status-lines.jq too, by the same
+# rules) is a question Jordan hasn't answered. A missing section, or one
+# that says `None.`, has none. They count whoever last edited the body:
+# a box can only hold the check back.
+#
+# Reviews Complete passes only when all three marks hold, no question is
+# open and H is 0 commits behind the base. Exit status: 0 pass, 1
+# incomplete, 2 error.
 # Any API or git error fails the check, and the job tries to remove the
 # mark labels so none is left vouching for a head it couldn't check.
 set -euo pipefail
@@ -68,6 +75,12 @@ summary() {
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
   fi
+}
+
+# Text from the body, with every ASCII punctuation mark backslash-escaped,
+# so it shows in the summary as written: no links, images or HTML.
+md_literal() {
+  printf '%s' "$1" | sed 's/[[:punct:]]/\\&/g'
 }
 
 current_labels=""
@@ -164,6 +177,13 @@ if $body_trusted; then
     'include "status-lines"; .body | status_marks[] | select(.[0] != "unparsed") | @tsv') ||
     die "Could not parse the pull request body"
 fi
+
+# Unticked boxes under `## Needs your call`, one question per line.
+questions=$(printf '%s' "$pr" | jq -r -L "$status_lib" \
+  'include "status-lines"; .body | open_questions[] | gsub("[\r\n]"; " ")') ||
+  die "Could not parse the Needs your call section"
+open_count=0
+[ -z "$questions" ] || open_count=$(printf '%s\n' "$questions" | wc -l | tr -d ' ')
 
 # --- Commits -----------------------------------------------------------------
 
@@ -353,13 +373,23 @@ report="#$PR_NUMBER at ${head:0:7}
   agent-reviewed:  $(mark "$agent") ($agent_note)
   jordan-reviewed: $(mark "$jordan") ($jordan_note)
   curated:         $(mark "$curated") ($curated_note)
+  open questions:  $open_count
   behind $base_branch: $behind"
 echo "$report"
 summary '```'
 summary "$report"
 summary '```'
 
-if $agent && $jordan && $curated && [ "$behind" = 0 ]; then
+if [ "$open_count" != 0 ]; then
+  echo "Needs your call has $open_count open question(s):"
+  summary "**Needs your call has $open_count open question(s):**"
+  while IFS= read -r question; do
+    echo "  - [ ] $question"
+    summary "- \\[ \\] $(md_literal "$question")"
+  done <<<"$questions"
+fi
+
+if $agent && $jordan && $curated && [ "$open_count" = 0 ] && [ "$behind" = 0 ]; then
   echo "Reviews complete."
   exit 0
 fi
@@ -367,6 +397,10 @@ missing=""
 $agent || missing="$missing agent review,"
 $jordan || missing="$missing Jordan's OK,"
 $curated || missing="$missing curation,"
+if [ "$open_count" != 0 ]; then
+  names=$(printf '%s\n' "$questions" | awk '{ gsub(/"/, "\\\""); printf "%s\"%s\"", (NR > 1 ? "; " : ""), $0 }')
+  missing="$missing Jordan's answer to $open_count open question(s) in Needs your call ($names),"
+fi
 [ "$behind" = 0 ] || missing="$missing a rebase onto $base_branch,"
 echo "::error::Reviews aren't complete. Still needs:${missing%,}."
 exit 1
