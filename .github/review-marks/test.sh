@@ -301,7 +301,13 @@ case "$*" in
   "api repos/o/r/labels/"*) ;;
   "pr list"*) ;;
   "repo clone"*) git clone -q --depth 1 --branch "$SETUP_BRANCH" "file://$SETUP_ORIGIN" "$4" ;;
-  "pr create"*) echo https://github.com/o/r/pull/1 ;;
+  "pr create"*)
+    while [ $# -gt 0 ]; do
+      [ "$1" = --body-file ] && [ -n "${SETUP_BODY:-}" ] && cp "$2" "$SETUP_BODY"
+      shift
+    done
+    echo https://github.com/o/r/pull/1
+    ;;
   "api repos/o/r/contents/"*) ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
@@ -324,7 +330,7 @@ git -C "$s" commit -q -m "chore: Start"
 git -C "$s" push -q "$SETUP_ORIGIN" "$SETUP_BRANCH"
 setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
 caller=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/workflows/review-marks.yml 2>/dev/null)
-printf '%s' "$caller" | grep -qF "branches: [ release/2026 ]"
+printf '%s' "$caller" | grep -qF "branches: [ 'release/2026' ]"
 setup_check "a branch name with a slash lands in the caller" $?
 printf '%s' "$setup_out" | grep -q "needs admin rights on o/r, which tester doesn't have"
 setup_check "missing admin rights are named" $?
@@ -336,6 +342,72 @@ setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
 rc=$?
 [ "$rc" = 0 ] && printf '%s' "$setup_out" | grep -q "files: already in place"
 setup_check "a leftover branch doesn't matter when nothing changes" $?
+
+# Pull requests into release branches, a PR template with an older
+# Status section, and a workflow with its own approval check.
+export SETUP_ORIGIN="$tmp/setup-origin2.git" SETUP_BRANCH=main SETUP_BODY="$tmp/setup-body.md"
+git init -q --bare "$SETUP_ORIGIN"
+s="$tmp/setup-seed2"
+git init -q "$s"
+git -C "$s" checkout -q -b main
+mkdir -p "$s/.github/workflows"
+cat >"$s/.github/workflows/ci.yml" <<'YML'
+# Runs before /code-review, so it checks no approval.
+on:
+  push:
+    branches: [ main, push-only ]
+  pull_request:
+    types: [ opened ]
+    branches:
+    - main
+    - 'release--*'   # release branches
+    - "!release--old"
+  pull_request_target:
+    branches: [
+      '1.10',
+      main
+    ]
+jobs: {}
+YML
+cat >"$s/.github/workflows/body.yml" <<'YML'
+on:
+  pull_request_target:
+    branches: [ "*/stack" ]
+# Needs "- /code-review: approved on <head sha>".
+jobs: {}
+YML
+printf '%s\n' "## Status" "<!-- - /code-review: approved on <sha>; re-stamp it on every head -->" "" "## Checks" >"$s/.github/pull_request_template.md"
+git -C "$s" add .
+git -C "$s" commit -q -m "chore: Start"
+git -C "$s" push -q "$SETUP_ORIGIN" main
+setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
+caller=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/workflows/review-marks.yml 2>/dev/null)
+printf '%s' "$caller" | grep -qF "branches: [ 'main', '*/stack', 'release--*', '1.10' ]"
+setup_check "the caller covers every pull request base, not negated or push-only ones" $?
+printf '%s' "$setup_out" | grep -q "warning: .github/pull_request_template.md has a ## Status section without the review marks"
+setup_check "an older Status section is flagged" $?
+git --git-dir="$SETUP_ORIGIN" diff --quiet main review-process -- .github/pull_request_template.md
+setup_check "an older Status section is left as it is" $?
+printf '%s' "$setup_out" | grep -q "warning: .github/workflows/body.yml checks /code-review approvals itself" &&
+  ! printf '%s' "$setup_out" | grep -q "ci.yml checks"
+setup_check "a workflow's own approval check is flagged" $?
+grep -q "Left for a hand edit" "$SETUP_BODY" && grep -qF ".github/workflows/body.yml" "$SETUP_BODY" &&
+  grep -qF ".github/pull_request_template.md" "$SETUP_BODY"
+setup_check "the pull request lists what's left for a hand edit" $?
+
+# A caller set up before it covered every base: flagged, not rewritten,
+# with no pull request to list it in.
+c="$tmp/setup-old-caller"
+git clone -q --branch review-process "file://$SETUP_ORIGIN" "$c"
+sed -i.bak "s/branches: \[ .* \]/branches: [ main ]/" "$c/.github/workflows/review-marks.yml"
+rm "$c/.github/workflows/review-marks.yml.bak"
+git -C "$c" commit -q -am "chore: Cover only main"
+git -C "$c" push -q origin HEAD:main
+setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
+printf '%s' "$setup_out" | grep -qF "doesn't recheck on a push to */stack, release--*, 1.10" &&
+  printf '%s' "$setup_out" | grep -q "left for a hand edit, with no pull request" &&
+  git -C "$c" diff --quiet HEAD "$(git --git-dir="$SETUP_ORIGIN" rev-parse main)"
+setup_check "an older caller's missing bases are flagged" $?
 
 # --- same-diff.sh on its own ---------------------------------------------------
 

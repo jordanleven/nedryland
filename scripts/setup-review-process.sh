@@ -10,12 +10,16 @@
 # 2. Opens a draft pull request (branch `review-process`), never a push to
 #    the default branch, that:
 #    - adds .github/workflows/review-marks.yml, the thin caller of
-#      Nedryland's shared Review Marks workflow;
+#      Nedryland's shared Review Marks workflow, rechecking open pull
+#      requests on a push to the default branch or to any branch the
+#      repo's other workflows take pull requests into;
 #    - adds a `## Status` section to the PR template (or creates one);
 #    - removes .github/workflows/drop-curated-label.yml, which Review
 #      Marks replaces (the two would fight over the curated label).
 #    Nothing changes if the files are already in place or the pull
-#    request is already open.
+#    request is already open. It warns about what it leaves for a hand
+#    edit: a `## Status` section that doesn't describe the review marks,
+#    and other workflows that check a /code-review approval themselves.
 # 3. Offers to make "Review Marks / Reviews Complete" a required check on
 #    the default branch, once the caller is on it (requiring it before
 #    would block every pull request, the setup one included). That needs
@@ -82,6 +86,50 @@ ensure_label() { # <name> <color> <description>
     die "can't create the $1 label"
   echo "label $1: created"
 }
+# Branch patterns from workflow triggers, one per line, read with Ruby's
+# YAML parser (macOS and GitHub's runners ship it):
+#   workflow_branches bases <file>...   every pattern in the `branches:`
+#       filter of a pull_request or pull_request_target trigger: the
+#       branches pull requests can target
+#   workflow_branches push <file>...    every pattern in a push trigger's
+#       `branches:` filter
+# Negated patterns are left out. A file it can't parse is skipped with a
+# warning; with no Ruby it fails.
+workflow_branches() { # <bases | push> <file>...
+  command -v ruby >/dev/null || return 1
+  # shellcheck disable=SC2016 # Ruby code, not shell
+  ruby --disable-gems -ryaml -e '
+    events = ARGV.shift == "push" ? ["push"] : ["pull_request", "pull_request_target"]
+    ARGV.each do |file|
+      begin
+        doc = YAML.safe_load(File.read(file))
+      rescue StandardError => e
+        warn "warning: cannot read #{file} (#{e.message.lines.first.strip}); its branch filters are left out"
+        next
+      end
+      next unless doc.is_a?(Hash)
+      # YAML 1.1 reads a bare `on` key as true.
+      on = doc.key?("on") ? doc["on"] : doc[true]
+      next unless on.is_a?(Hash)
+      events.each do |event|
+        trigger = on[event]
+        next unless trigger.is_a?(Hash)
+        Array(trigger["branches"]).each do |pattern|
+          pattern = pattern.to_s
+          puts pattern unless pattern.empty? || pattern.start_with?("!")
+        end
+      end
+    end
+  ' "$@"
+}
+
+# A YAML flow-list entry, always single-quoted, so a name like 1.10,
+# 2024 or true stays a string.
+yaml_item() {
+  local q="'"
+  printf "'%s'" "${1//$q/$q$q}"
+}
+
 ensure_label agent-reviewed 1D76DB "Head approved by the agent /code-review"
 ensure_label jordan-reviewed 5319E7 "Jordan OK'd this diff; agents may curate"
 ensure_label curated 0E8A16 "Commits curated for main"
@@ -101,16 +149,49 @@ else
   git switch -q -c "$branch"
   changes=""
 
+  hand_edits=""
   caller=.github/workflows/review-marks.yml
+  # A push to any base rechecks the open pull requests into it, so the
+  # caller covers the default branch and every branch the repo's other
+  # workflows take pull requests into.
+  workflows=()
+  while IFS= read -r workflow; do
+    [ "$workflow" = "./$caller" ] || workflows+=("$workflow")
+  done < <(find ./.github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | sort)
+  bases=$default_branch
+  if [ ${#workflows[@]} -gt 0 ]; then
+    if found=$(workflow_branches bases "${workflows[@]}"); then
+      bases=$(printf '%s\n%s\n' "$default_branch" "$found" | awk 'NF && !seen[$0]++')
+    else
+      echo "warning: Ruby isn't installed, so the workflows' branch filters weren't read; the caller covers only $default_branch" >&2
+      hand_edits="$hand_edits- Add any branch pull requests here target, besides \`$default_branch\`, to the \`push\` trigger in \`$caller\`."$'\n'
+    fi
+  fi
   if [ -e "$caller" ]; then
     echo "files: $caller already there"
+    # One set up before the caller covered every base may miss some.
+    if have=$(workflow_branches push "$caller"); then
+      missing=$(printf '%s\n' "$bases" | while IFS= read -r base; do
+        printf '%s\n' "$have" | grep -qxF -- "$base" || printf '%s\n' "$base"
+      done)
+      if [ -n "$missing" ]; then
+        list=$(printf '%s\n' "$missing" | paste -sd, - | sed 's/,/, /g')
+        echo "warning: $caller doesn't recheck on a push to $list; add it to its push trigger by hand" >&2
+        hand_edits="$hand_edits- Add $list to the \`push\` trigger's branches in \`$caller\`, so pull requests into it are rechecked when it moves."$'\n'
+      fi
+    fi
   else
+    items=""
+    while IFS= read -r base; do
+      items="${items:+$items, }$(yaml_item "$base")"
+    done <<<"$bases"
     mkdir -p .github/workflows
     # Bash replacement, not sed: a branch name may hold any sed delimiter.
     template_text=$(cat "$caller_template")
-    printf '%s\n' "${template_text//__DEFAULT_BRANCH__/$default_branch}" >"$caller"
+    printf '%s\n' "${template_text//__BASE_BRANCHES__/$items}" >"$caller"
     git add "$caller"
-    changes="$changes- Adds \`$caller\`, the caller of the shared Review Marks workflow."$'\n'
+    echo "files: $caller rechecks pull requests on a push to $items"
+    changes="$changes- Adds \`$caller\`, the caller of the shared Review Marks workflow. It rechecks open pull requests on a push to $items."$'\n'
   fi
 
   status_section='## Status
@@ -148,7 +229,19 @@ them. Before the review runs, write "- /code-review: pending".
   else
     while IFS= read -r template; do
       if grep -Eiq '^##[[:space:]]+Status[[:space:]]*$' "$template"; then
-        echo "files: ${template#./} already has a ## Status section"
+        # Up to date only when the section names the lead's and Jordan's
+        # marks; an older one may still say to re-stamp the approval on
+        # every head. Its other lines are the repo's own, so it's left for
+        # a hand edit rather than rewritten.
+        section=$(awk 'tolower($0) ~ /^##[[:space:]]+status[[:space:]]*$/ { s = 1; next }
+          s && /^##?([[:space:]]|$)/ { s = 0 } s' "$template")
+        if printf '%s' "$section" | grep -qF -- '- lead: fixes checked on' &&
+          printf '%s' "$section" | grep -qF -- '- Jordan: OK on'; then
+          echo "files: ${template#./} already has a ## Status section"
+        else
+          echo "warning: ${template#./} has a ## Status section without the review marks; update it by hand (docs/review-process.md)" >&2
+          hand_edits="$hand_edits- Update the \`## Status\` section of \`${template#./}\` to describe the review marks (\`- lead: fixes checked on\`, \`- Jordan: OK on\`) and the same-diff rule."$'\n'
+        fi
         continue
       fi
       printf '\n%s\n' "$status_section" >>"$template"
@@ -162,8 +255,24 @@ them. Before the review runs, write "- /code-review: pending".
     changes="$changes- Removes \`drop-curated-label.yml\`: Reviews Complete now keeps the \`curated\` label in step with the curate-commits marker, and the two would fight over it."$'\n'
   fi
 
+  # Other workflows that check a /code-review approval themselves, likely
+  # on the exact head SHA, which a curate breaks: they name the mark's
+  # "code-review: approved" text. Reviews Complete owns approval now, so
+  # they're listed for a hand edit.
+  old_checks=$(grep -lE -- 'code-review:.{0,8}approved' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null |
+    grep -vxE '\.github/workflows/(review-marks|drop-curated-label)\.ya?ml' || true)
+  while IFS= read -r workflow; do
+    [ -n "$workflow" ] || continue
+    echo "warning: $workflow checks /code-review approvals itself; Reviews Complete owns approval now, so drop or align that check by hand" >&2
+    hand_edits="$hand_edits- \`$workflow\` checks \`/code-review\` approvals itself. Reviews Complete owns approval now, with the same-diff rule; drop that check or align it."$'\n'
+  done <<<"$old_checks"
+
   if [ -z "$changes" ]; then
     echo "files: already in place"
+    if [ -n "$hand_edits" ]; then
+      echo "files: left for a hand edit, with no pull request to list them:"
+      printf '%s' "$hand_edits"
+    fi
   else
     # Only now, when there's something to push, does a leftover branch
     # matter.
@@ -174,13 +283,24 @@ them. Before the review runs, write "- /code-review: pending".
 OK from Jordan per pull request, then agents curate, push and mark it
 ready, and Jordan merges. Reviews Complete, from Nedryland's shared
 Review Marks workflow, checks the marks and keeps the labels in step."
-    git push -q origin "HEAD:refs/heads/$branch" || die "can't push $branch"
+    # GitHub's remote notices (the pull request link, Dependabot alerts)
+    # are noise here; they're shown only if the push fails.
+    git push -q origin "HEAD:refs/heads/$branch" 2>"$work/push.err" || {
+      cat "$work/push.err" >&2
+      die "can't push $branch"
+    }
     body=$(mktemp "${TMPDIR:-/tmp}/setup-review-process-body.XXXXXX")
     {
       echo "Opts this repo into the shared review process from jordanleven/nedryland (\`docs/review-process.md\`)."
       echo
       printf '%s' "$changes"
       echo
+      if [ -n "$hand_edits" ]; then
+        echo "Left for a hand edit in this pull request:"
+        echo
+        printf '%s' "$hand_edits"
+        echo
+      fi
       echo "## Validation steps"
       echo
       echo "1. Read \`.github/workflows/review-marks.yml\`: it only calls \`jordanleven/nedryland/.github/workflows/review-marks.yml@main\`."

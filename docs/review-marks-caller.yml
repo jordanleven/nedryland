@@ -19,7 +19,7 @@ on:
       - ready_for_review
       - converted_to_draft
   push:
-    branches: [ __DEFAULT_BRANCH__ ]
+    branches: [ __BASE_BRANCHES__ ]
 
 permissions: {}
 

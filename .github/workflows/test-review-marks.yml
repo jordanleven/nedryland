@@ -38,7 +38,7 @@ jobs:
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
           ./actionlint -color .github/workflows/*.yml
-          sed 's/__DEFAULT_BRANCH__/master/' docs/review-marks-caller.yml >"$RUNNER_TEMP/caller.yml"
+          sed 's/__BASE_BRANCHES__/master/' docs/review-marks-caller.yml >"$RUNNER_TEMP/caller.yml"
           ./actionlint -color "$RUNNER_TEMP/caller.yml"
 
       - name: Run the test harness

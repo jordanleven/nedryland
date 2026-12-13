@@ -70,7 +70,17 @@ scripts/setup-review-process.sh <owner/repo>
    `.github/workflows/review-marks.yml` (the caller, from
    `docs/review-marks-caller.yml`), adds a `## Status` section to the PR
    template (or creates a template), and removes `drop-curated-label.yml`,
-   which Reviews Complete replaces.
+   which Reviews Complete replaces. The caller rechecks open PRs on a
+   push to the default branch and to every base in the `branches:`
+   filters of the repo's `pull_request` and `pull_request_target`
+   triggers, such as `release--*`.
+   It reads the filters with Ruby's YAML parser (macOS and GitHub's
+   runners ship it). It leaves a few things for a hand edit, warns about
+   them and lists them in the PR (or on its own output, when there's no
+   PR to open): a template whose `## Status` section doesn't name the
+   `lead:` and `Jordan:` marks (its other lines are the repo's own), any
+   other workflow that checks a `/code-review: approved` mark itself,
+   and an existing caller that misses a base.
 3. Review and merge that PR like any other.
 4. Run the script again. On a public repo, or a private one on a paid
    plan, it offers to make **Review Marks / Reviews Complete** a required
