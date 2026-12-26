@@ -100,8 +100,29 @@ sd_merge_base() {
 }
 
 # The change from <from> to <to>, as one hash. 1 when there's no change,
-# 2 on error.
+# 2 on error. With SD_CACHE set to a directory, each pair of full SHAs is
+# worked out once, for a caller that compares many commits. The hash for a
+# pair never changes, so the directory can be kept between runs.
 sd_change_id() {
+  local cache="" out rc=0 part
+  case "${SD_CACHE:-}:$1$2" in
+    :* | *:*[!0-9a-f]*) ;;
+    *) cache="$SD_CACHE/$1-$2" ;;
+  esac
+  if [ -n "$cache" ] && [ -s "$cache" ]; then
+    cat "$cache"
+    return 0
+  fi
+  out=$(sd_work_out_change_id "$1" "$2") || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  # Moved into place whole, since another comparison may be reading it. A
+  # cache that can't be written only costs time.
+  if [ -n "$cache" ]; then
+    part=$(mktemp "$cache.XXXXXX" 2>/dev/null) && printf '%s' "$out" >"$part" && mv -f "$part" "$cache" || true
+  fi
+  printf '%s' "$out"
+}
+sd_work_out_change_id() {
   local from=$1 to=$2 text raw bins path blob added deleted
   raw=$(set -o pipefail; sd_git diff --raw --no-renames --no-abbrev "$from" "$to" |
     sed -E 's/^(:[0-7]+ [0-7]+) [0-9a-f]+ [0-9a-f]+ /\1 /') || return 2
@@ -253,6 +274,7 @@ sd_history_lost() { # <history>
 # Prints the later of two commits. 1 when neither holds the other.
 sd_later() {
   local rc=0
+  if [ "$1" = "$2" ]; then printf '%s' "$1"; return 0; fi
   sd_git merge-base --is-ancestor "$1" "$2" || rc=$?
   case "$rc" in
     0) printf '%s' "$2"; return 0 ;;

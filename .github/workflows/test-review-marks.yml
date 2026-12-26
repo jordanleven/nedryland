@@ -9,6 +9,7 @@ on:
       - 'docs/review-marks-caller.yml'
       - 'scripts/setup-review-process.sh'
       - 'skills/curate-commits/same-diff.sh'
+      - 'skills/tech-lead/checks.jq'
       - 'skills/tech-lead/pr-status.sh'
       - 'skills/tech-lead/status-lines.jq'
   push:
