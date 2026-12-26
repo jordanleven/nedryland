@@ -401,6 +401,10 @@ recheck "skipped runs are passed over for the last real one" 0 "11,21" \
   "22:completed:skipped 21:completed:success 20:completed:failure"
 recheck "a skipped run doesn't hide a failing one" 0 "" "12:completed:skipped 11:completed:failure"
 recheck "no run, and only skipped runs, are left alone" 0 "" "" "21:completed:skipped"
+recheck "runs that never started are passed over, since GitHub won't re-run them" 0 "11,21" \
+  "12:completed:startup_failure 11:completed:success" \
+  "23:completed:startup_failure 22:completed:skipped 21:completed:success"
+FORCED=true recheck "a run that never started is all there is" 0 "" "11:completed:startup_failure"
 recheck "a queued run that then skips doesn't hide a green one" 0 "11" \
   "12:queued: 11:completed:success | 12:completed:skipped 11:completed:success"
 recheck "a run that passes during the push is rechecked" 0 "11" \

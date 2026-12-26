@@ -6,7 +6,8 @@
 # pull request's latest finished run rechecks it at the current state. The
 # latest is the one that started last, since a re-run keeps its old place
 # in the list. Runs that skipped the job (their event couldn't change the
-# marks) are passed over: they hold no result.
+# marks) are passed over: they hold no result. So are runs that never
+# started (startup_failure), which GitHub refuses to re-run (HTTP 403).
 #
 # A run still going can't be re-run, and may skip the job, or pass having
 # read the base before this push. So wait for it, up to RECHECK_WAIT
@@ -61,7 +62,7 @@ read_runs() { # <sha>
   # shellcheck disable=SC2016 # jq variables, not shell
   run=$(gh api "repos/$REPO/actions/workflows/$workflow_file/runs?event=pull_request_target&head_sha=$1&per_page=100" \
     --jq '([.workflow_runs[] | select(.status != "completed")] | length) as $going
-      | [.workflow_runs[] | select(.status == "completed" and .conclusion != "skipped")]
+      | [.workflow_runs[] | select(.status == "completed" and .conclusion != "skipped" and .conclusion != "startup_failure")]
       | sort_by([.run_started_at, .id]) | last
       | "\($going) \(.id // "") \(.conclusion // "")"')
 }
