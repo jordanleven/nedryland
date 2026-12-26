@@ -377,6 +377,10 @@ install_ghostty_theme() {
   fi
 }
 
+install_previews_extension_helper() {
+  "$install_current_directory/scripts/previews-extension.sh" install
+}
+
 prompt_user_for_update() {
   prompt=$1
   selected_option="yes"
@@ -469,6 +473,7 @@ nedryland_init() {
   run_install_step "shared skills" install_shared_skills || return $?
   run_install_step "cmux theme" install_cmux_theme || return $?
   run_install_step "Ghostty theme" install_ghostty_theme || return $?
+  run_install_step "previews extension helper" install_previews_extension_helper || return $?
 }
 
 nedryland_update() {
@@ -478,6 +483,7 @@ nedryland_update() {
   run_optional_install_step "Codex skill symlinks" sync_codex_skill_links || return $?
   run_optional_install_step "cmux theme" install_cmux_theme || return $?
   run_optional_install_step "Ghostty theme" install_ghostty_theme || return $?
+  run_optional_install_step "previews extension helper" install_previews_extension_helper || return $?
 }
 
 # Check if we need to do an initial install of Nedryland

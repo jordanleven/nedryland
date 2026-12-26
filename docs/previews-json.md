@@ -11,7 +11,8 @@ git config --global --add previews.project <path>
 A server outside git is left out of `--all`, unless a folder you list
 holds it.
 
-The table and `previews --open` both read this JSON. Titles, branches and commits are text other people can
+The table, `previews --open` and the [Chrome extension](../chrome/previews/README.md)
+all read this JSON. Titles, branches and commits are text other people can
 write, so escape them before putting them in HTML.
 
 `version` goes up when a field is removed or changes meaning. New fields

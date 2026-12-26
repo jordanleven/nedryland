@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Nedryland Previews",
+  "description": "Local PR previews, and what each one is waiting on.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "110",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5n3pxNxMzF/3HXIaaNn/s9k2hqeMnzrxsrTw63q/7Xn4kPoUXvhglvF2Yqxzt8XYXfHt1GsbMRp2a7vry7TsKptu+POKCKhdPPd2V9NnionbqqZtm0UlaT2Cl7Gd6cPQsyr+sqdShrhHcey09rFf7s4TGxcLX937M27XyHmnp5LPNqfzqCHU390ZH6mAf/UcTf3rFjizx0lu4ax7Py0Tr822YezKY/mZIsbulyRh1pqmGjyXmM0JQbdtlUuQsSIgcl3yjzvt09liXRIe1hlsrUVVDdCkg01CssoAwmUgp/FDbm82fgbIzKOX2l7/vsG8zIIXTFQzJa2vkayddt3WUwIDAQAB",
+  "permissions": ["nativeMessaging"],
+  "action": {
+    "default_title": "Previews",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png" }
+  },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

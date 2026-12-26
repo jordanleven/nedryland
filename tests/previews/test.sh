@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests previews' tables and JSON against a made-up world in a temporary
-# home folder.
+# Tests previews' tables and JSON, the extension's native messaging helper
+# and its installer, against a made-up world in a temporary home folder.
 #
 # Usage: bash tests/previews/test.sh [--update]
 #
@@ -122,6 +122,85 @@ for args in '--all' '--json --watch' '--json --open 12' '--json --all -R example
   previews scratch $args >/dev/null 2>&1
   ok "refuses $args" test $? -eq 1
 done
+
+helper="$repo/chrome/previews/host/previews-host"
+id=$(python3 - "$repo/chrome/previews/extension/manifest.json" <<'PY'
+import base64, hashlib, json, sys
+key = base64.b64decode(json.load(open(sys.argv[1]))["key"])
+print("".join(chr(ord("a") + int(c, 16)) for c in hashlib.sha256(key).hexdigest()[:32]))
+PY
+)
+# Sends one message and prints the answer's JSON, checking its length.
+ask() { # <origin> <message>
+  python3 - "$helper" "$@" <<'PY'
+import struct, subprocess, sys
+helper, origin, message = sys.argv[1:]
+body = message.encode()
+# Like Chrome, keep stdin open until the answer comes.
+process = subprocess.Popen([helper, origin], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+process.stdin.write(struct.pack("=I", len(body)) + body)
+process.stdin.flush()
+answer = process.stdout.read()
+if process.wait() or not answer:
+    sys.exit(1)
+size, = struct.unpack("=I", answer[:4])
+assert size == len(answer) - 4
+sys.stdout.buffer.write(answer[4:])
+PY
+}
+origin="chrome-extension://$id/"
+scrub='.data.projects'
+ok 'helper: sends the JSON' test "$(ask "$origin" '{}' | jq -S "$scrub")" = "$(jq -S .projects "$tmp/all.json")"
+ok 'helper: ignores what it is sent' test "$(ask "$origin" '{"command":"--no-pr","path":"/etc"}' | jq -S "$scrub")" = "$(jq -S .projects "$tmp/all.json")"
+refuses() { ! ask "$@"; }
+ok 'helper: refuses another extension' refuses 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/' '{}'
+ok 'helper: refuses a long message' refuses "$origin" "$(printf '%2000s' x)"
+printf '#!/bin/sh\nexit 3\n' >"$tmp/jq"; chmod +x "$tmp/jq"
+ok 'helper: reports a failure' test "$(PATH="$tmp:$PATH" ask "$origin" '{}' | jq -r .error)" = failed
+# A popup that closes early: the helper stops the command it started.
+mkdir "$tmp/slow"
+printf '#!/bin/sh\necho $$ >"%s"\nexec sleep 30\n' "$tmp/slow/pid" >"$tmp/slow/lsof"; chmod +x "$tmp/slow/lsof"
+closes_early() {
+  PATH="$tmp/slow:$PATH" python3 - "$helper" "$origin" "$tmp/slow/pid" <<'PY'
+import os, struct, subprocess, sys, time
+helper, origin, pid_file = sys.argv[1:]
+process = subprocess.Popen([helper, origin], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+process.stdin.write(struct.pack("=I", 2) + b"{}")
+process.stdin.flush()
+for _ in range(100):
+    if os.path.exists(pid_file) and open(pid_file).read().strip():
+        break
+    time.sleep(0.05)
+pid = int(open(pid_file).read())
+process.stdin.close()
+assert process.wait(timeout=5) == 1
+for _ in range(100):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit(0)
+    time.sleep(0.05)
+sys.exit(1)
+PY
+}
+ok 'helper: stops when the popup closes' closes_early
+
+installer="$repo/scripts/previews-extension.sh"
+chrome="$HOME/Library/Application Support/Google/Chrome"
+manifest="$chrome/NativeMessagingHosts/com.jordanleven.nedryland.previews.json"
+"$installer" install >/dev/null 2>&1
+ok 'installer: skips without Chrome' test $? -eq 1 -a ! -e "$chrome"
+mkdir -p "$chrome"
+ok 'installer: installs' "$installer" install
+cp "$manifest" "$tmp/first"
+ok 'installer: installs again' "$installer" install
+ok 'installer: changes nothing the second time' cmp "$manifest" "$tmp/first"
+# shellcheck disable=SC2016 # for jq
+ok 'installer: allows only this extension' jq -e --arg id "$id" --arg path "$helper" \
+  '.allowed_origins == ["chrome-extension://\($id)/"] and .path == $path' "$manifest"
+ok 'installer: removes' "$installer" remove
+ok 'installer: leaves nothing' test -z "$(ls -A "$chrome/NativeMessagingHosts")"
+ok 'installer: removes again' "$installer" remove
 
 echo
 if [ "$failures" -gt 0 ]; then

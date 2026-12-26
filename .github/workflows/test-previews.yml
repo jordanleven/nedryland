@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/test-previews.yml'
+      - 'chrome/previews/**'
+      - 'scripts/previews-extension.sh'
       - 'skills/curate-commits/same-diff.sh'
       - 'skills/tech-lead/**'
       - 'tests/previews/**'
@@ -30,7 +32,10 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -qy zsh
 
       - name: Lint the scripts
-        run: shellcheck -x skills/tech-lead/pr-status.sh tests/previews/*.sh tests/previews/bin/*
+        run: shellcheck -x scripts/previews-extension.sh skills/tech-lead/pr-status.sh tests/previews/*.sh tests/previews/bin/*
 
-      - name: Test previews
+      - name: Test previews, the helper and its installer
         run: bash tests/previews/test.sh
+
+      - name: Test the popup's logic
+        run: node --test tests/previews/model.test.mjs

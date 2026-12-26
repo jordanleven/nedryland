@@ -1,0 +1,111 @@
+#!/usr/bin/perl
+# The previews extension's native messaging helper. Chrome starts it for
+# each request. It runs one fixed command, `previews --json --all`, and
+# sends back what that prints.
+#
+# It takes nothing from the extension: the message is read and thrown
+# away. It answers only the extension ID below, opens no network port, and
+# is plain Perl because macOS ships it and Chrome's PATH has little else.
+#
+# The answer is {"ok": true, "data": <the JSON>} or
+# {"ok": false, "error": "timeout" | "failed" | "too-large", "message": "..."}.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use File::Temp qw(tempfile);
+use IO::Select;
+use JSON::PP;
+
+# From the public key in ../extension/manifest.json.
+my $ORIGIN = 'chrome-extension://emppeimgkliljjigjnjkieafjikbahcc/';
+my $TIMEOUT = 60;
+# Chrome drops the connection on a message over 1 MB.
+my $MAX_BYTES = 1024 * 1024 - 1024;
+
+if (!@ARGV || $ARGV[0] ne $ORIGIN) {
+  print STDERR "previews-host: only the previews extension may use this\n";
+  exit 1;
+}
+
+binmode STDIN;
+binmode STDOUT;
+
+# A message is its length as 4 native-order bytes, then that much JSON.
+# sysread, so nothing is left in a buffer that select below can't see.
+(sysread(STDIN, my $header, 4) // 0) == 4 or exit 1;
+my $length = unpack 'L', $header;
+exit 1 if $length > 1024;
+!$length or (sysread(STDIN, my $ignored, $length) // 0) == $length or exit 1;
+
+sub answer {
+  my ($body) = @_;
+  print STDOUT pack('L', length $body), $body;
+  close STDOUT;
+  exit 0;
+}
+sub fail {
+  my ($error, $message) = @_;
+  answer(encode_json({ ok => JSON::PP::false, error => $error, message => $message }));
+}
+
+my $previews = dirname(abs_path($0)) . '/../../../zshell/zshell.previews.zsh';
+# Chrome started from the Dock has only the system PATH, and gh isn't on it.
+$ENV{PATH} = join ':', grep { length } $ENV{PATH}, qw(/opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin);
+
+my $errors = tempfile();
+pipe(my $out, my $in) or fail('failed', "Couldn't start previews.");
+my $child = fork;
+defined $child or fail('failed', "Couldn't start previews.");
+if (!$child) {
+  # Its own process group, so a timeout stops everything it started.
+  setpgrp(0, 0);
+  close $out;
+  open STDIN, '<', '/dev/null';
+  open STDOUT, '>&', $in;
+  open STDERR, '>&', $errors;
+  chdir($ENV{HOME} || '/');
+  exec '/bin/zsh', '-f', '-c', '. "$1" && previews_list --json --all', 'previews', $previews;
+  exit 127;
+}
+close $in;
+
+my $stop = sub { kill 'TERM', -$child };
+$SIG{TERM} = $SIG{INT} = $SIG{HUP} = sub { $stop->(); exit 1 };
+
+my $json = '';
+my $finished = eval {
+  local $SIG{ALRM} = sub { die "timeout\n" };
+  alarm $TIMEOUT;
+  my $inputs = IO::Select->new($out, \*STDIN);
+  READ: while (1) {
+    for my $ready ($inputs->can_read) {
+      my $read = sysread($ready, my $chunk, 65536);
+      if ($ready == $out) {
+        last READ if !$read;
+        $json .= $chunk;
+      } elsif (!$read) {
+        # Chrome closes stdin when the popup closes: nobody's waiting.
+        $stop->();
+        exit 1;
+      }
+    }
+  }
+  waitpid $child, 0;
+  alarm 0;
+  1;
+};
+if (!$finished) {
+  $stop->();
+  fail('timeout', "previews took longer than $TIMEOUT seconds.");
+}
+if ($? != 0 || !eval { ref decode_json($json) eq 'HASH' }) {
+  seek $errors, 0, 0;
+  local $/;
+  my $text = <$errors> // '';
+  $text =~ s/[^\x20-\x7e]+/ /g;
+  fail('failed', length $text ? substr($text, 0, 500) : 'previews printed nothing it should have.');
+}
+fail('too-large', 'There are too many PRs and servers to send to Chrome.') if length $json > $MAX_BYTES;
+chomp $json;
+answer(qq({"ok":true,"data":$json}));
