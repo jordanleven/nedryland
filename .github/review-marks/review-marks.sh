@@ -100,8 +100,13 @@ die() {
   exit 2
 }
 
+# Matched in bash: `grep -q` can exit before printf is done, and pipefail
+# then reads the match as a miss.
 has_label() {
-  printf '%s\n' "$current_labels" | grep -qx "$1"
+  case $'\n'"$current_labels"$'\n' in
+    *$'\n'"$1"$'\n'*) return 0 ;;
+  esac
+  return 1
 }
 
 in_list() { # <login> <list>

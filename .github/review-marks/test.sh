@@ -129,6 +129,15 @@ export PATH="$bin:$PATH" ORIGIN="$origin"
 pass=0
 failed=0
 
+# Whether <text> holds <string>, or a line that is exactly <string>. Not
+# `grep -q`, which can exit before printf is done, so that pipefail reads
+# the match as a miss.
+has() { # <text> <string>
+  case "$1" in *"$2"*) return 0 ;; esac
+  return 1
+}
+has_line() { has $'\n'"$1"$'\n' $'\n'"$2"$'\n'; } # <text> <string>
+
 # Set WANT_OUT to a string the script's output must hold.
 # case <name> <head> <body> <comments-json> <labels-csv> <expected exit> <expected label calls> [author] [editor]
 case_() {
@@ -156,7 +165,7 @@ case_() {
   got_exit=$?
   got_labels=$(sort "$MOCK/labels" | paste -sd, -)
   local out_ok=true
-  if [ -n "${WANT_OUT:-}" ] && ! printf '%s\n' "$out" | grep -qF -- "$WANT_OUT"; then
+  if [ -n "${WANT_OUT:-}" ] && ! has "$out" "$WANT_OUT"; then
     out_ok=false
   fi
   if [ "$got_exit" = "$want_exit" ] && [ "$got_labels" = "$want_labels" ] && $out_ok; then
@@ -444,14 +453,14 @@ git -C "$s" commit -q -m "chore: Start"
 git -C "$s" push -q "$SETUP_ORIGIN" "$SETUP_BRANCH"
 setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
 caller=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/workflows/review-marks.yml 2>/dev/null)
-printf '%s' "$caller" | grep -qF "branches: [ 'release/2026' ]"
+has "$caller" "branches: [ 'release/2026' ]"
 setup_check "a branch name with a slash lands in the caller" $?
-printf '%s' "$setup_out" | grep -q "needs admin rights on o/r, which tester doesn't have"
+has "$setup_out" "needs admin rights on o/r, which tester doesn't have"
 setup_check "missing admin rights are named" $?
 template=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/pull_request_template.md 2>/dev/null)
-printf '%s' "$template" | grep -qx '## Needs your call' &&
-  printf '%s' "$template" | grep -qxF -- '- [ ] <question>' &&
-  printf '%s' "$template" | grep -qxF -- '- [x] <question> Jordan: <answer>' &&
+has_line "$template" '## Needs your call' &&
+  has_line "$template" '- [ ] <question>' &&
+  has_line "$template" '- [x] <question> Jordan: <answer>' &&
   [ "$(printf '%s' "$template" | awk '/^## /' | paste -sd, -)" = "## Validation steps,## Needs your call,## Status" ] &&
   [ "$(printf '%s' "$template" | jq -Rsc -L "$here/../../skills/tech-lead" 'include "status-lines"; open_questions')" = "[]" ]
 setup_check "a new template has a Needs your call section above Status, with no open box" $?
@@ -461,7 +470,7 @@ setup_check "a new template has a Needs your call section above Status, with no 
 git --git-dir="$SETUP_ORIGIN" update-ref "refs/heads/$SETUP_BRANCH" review-process
 setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
 rc=$?
-[ "$rc" = 0 ] && printf '%s' "$setup_out" | grep -q "files: already in place"
+[ "$rc" = 0 ] && has "$setup_out" "files: already in place"
 setup_check "a leftover branch doesn't matter when nothing changes" $?
 
 # Pull requests into release branches, a PR template with an older
@@ -506,24 +515,24 @@ git -C "$s" commit -q -m "chore: Start"
 git -C "$s" push -q "$SETUP_ORIGIN" main
 setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
 caller=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/workflows/review-marks.yml 2>/dev/null)
-printf '%s' "$caller" | grep -qF "branches: [ 'main', '*/stack', 'release--*', '1.10' ]"
+has "$caller" "branches: [ 'main', '*/stack', 'release--*', '1.10' ]"
 setup_check "the caller covers every pull request base, not negated or push-only ones" $?
-printf '%s' "$setup_out" | grep -q "warning: .github/pull_request_template.md has a ## Status section without the review marks"
+has "$setup_out" "warning: .github/pull_request_template.md has a ## Status section without the review marks"
 setup_check "an older Status section is flagged" $?
 git --git-dir="$SETUP_ORIGIN" diff --quiet main review-process -- .github/pull_request_template.md
 setup_check "an older Status section is left as it is" $?
-printf '%s' "$setup_out" | grep -q "warning: .github/workflows/body.yml checks /code-review approvals itself" &&
-  ! printf '%s' "$setup_out" | grep -q "ci.yml checks"
+has "$setup_out" "warning: .github/workflows/body.yml checks /code-review approvals itself" &&
+  ! has "$setup_out" "ci.yml checks"
 setup_check "a workflow's own approval check is flagged" $?
 grep -q "Left for a hand edit" "$SETUP_BODY" && grep -qF ".github/workflows/body.yml" "$SETUP_BODY" &&
   grep -qF ".github/pull_request_template.md" "$SETUP_BODY"
 setup_check "the pull request lists what's left for a hand edit" $?
-printf '%s' "$setup_out" | grep -q "warning: .github/pull_request_template.md has no ## Needs your call section" &&
+has "$setup_out" "warning: .github/pull_request_template.md has no ## Needs your call section" &&
   grep -qF "Add a \`## Needs your call\` section above \`## Status\` in \`.github/pull_request_template.md\`" "$SETUP_BODY"
 setup_check "a Status section without Needs your call is flagged" $?
 feature=$(git --git-dir="$SETUP_ORIGIN" show review-process:.github/PULL_REQUEST_TEMPLATE/feature.md 2>/dev/null)
 sections=$(printf '%s' "$feature" | awk '/^## /' | paste -sd, -)
-printf '%s\n' "$sections" | grep -qxF "## What changed,## Needs your call,## Status"
+has_line "$sections" "## What changed,## Needs your call,## Status"
 setup_check "a template without Status gets Needs your call and Status" $?
 [ "$(awk '/^## /' "$SETUP_BODY" | paste -sd, -)" = "## Validation steps,## Needs your call,## Status" ] &&
   grep -qx 'None.' "$SETUP_BODY"
@@ -538,8 +547,8 @@ rm "$c/.github/workflows/review-marks.yml.bak"
 git -C "$c" commit -q -am "chore: Cover only main"
 git -C "$c" push -q origin HEAD:main
 setup_out=$(PATH="$sbin:$PATH" bash "$setup" o/r 2>&1)
-printf '%s' "$setup_out" | grep -qF "doesn't recheck on a push to */stack, release--*, 1.10" &&
-  printf '%s' "$setup_out" | grep -q "left for a hand edit, with no pull request" &&
+has "$setup_out" "doesn't recheck on a push to */stack, release--*, 1.10" &&
+  has "$setup_out" "left for a hand edit, with no pull request" &&
   git -C "$c" diff --quiet HEAD "$(git --git-dir="$SETUP_ORIGIN" rev-parse main)"
 setup_check "an older caller's missing bases are flagged" $?
 
