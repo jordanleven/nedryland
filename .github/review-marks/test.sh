@@ -570,23 +570,41 @@ recheck "a check that's already failing is left alone" 0 "22" \
 FORCED=true recheck "a forced push rechecks a failing one too" 0 "11" "11:completed:failure"
 recheck "a cancelled or timed-out run is rechecked" 0 "11,22" \
   "11:completed:cancelled" "22:completed:timed_out"
-recheck "skipped runs are passed over for the last real one" 0 "11,21" \
+recheck "the newest run is re-run, even if it skipped the job" 0 "13,22" \
   "13:completed:skipped 12:completed:skipped 11:completed:success" \
   "22:completed:skipped 21:completed:success 20:completed:failure"
 recheck "a skipped run doesn't hide a failing one" 0 "" "12:completed:skipped 11:completed:failure"
 recheck "no run, and only skipped runs, are left alone" 0 "" "" "21:completed:skipped"
-recheck "runs that never started are passed over, since GitHub won't re-run them" 0 "11,21" \
+recheck "runs that never started are passed over, since GitHub won't re-run them" 0 "11,22" \
   "12:completed:startup_failure 11:completed:success" \
   "23:completed:startup_failure 22:completed:skipped 21:completed:success"
 FORCED=true recheck "a run that never started is all there is" 0 "" "11:completed:startup_failure"
-recheck "a queued run that then skips doesn't hide a green one" 0 "11" \
+recheck "a queued run that then skips doesn't hide a green one" 0 "12" \
   "12:queued: 11:completed:success | 12:completed:skipped 11:completed:success"
 recheck "a run that passes during the push is rechecked" 0 "11" \
   "11:in_progress: | 11:completed:success"
 recheck "a run that never finishes doesn't hide a green one" 0 "11" \
   "12:queued: 11:completed:success"
-recheck "an older run re-run by hand to green is the latest" 0 "11" \
+recheck "an older run re-run by hand to green is the latest result" 0 "12" \
   "12:completed:failure 11:completed:success:50"
+recheck "an older run re-run by hand to red is the latest result" 0 "" \
+  "12:completed:skipped 11:completed:failure:50 10:completed:success"
+# Where the check is required, only the newest run counts.
+REQUIRED=true recheck "required: a newest run that skipped the job is re-run" 0 "12,21" \
+  "12:completed:skipped 11:completed:failure" "21:completed:skipped"
+REQUIRED=true recheck "required: an older run's later failure doesn't hide a green newest one" 0 "12" \
+  "12:completed:success 11:completed:failure:50"
+REQUIRED=true recheck "required: a newest run that failed is left alone" 0 "" \
+  "12:completed:failure 11:completed:success:50"
+REQUIRED=true recheck "required: a newest run that never finishes is an error, and the rest still run" 2 "21" \
+  "12:in_progress: 11:completed:success" "21:completed:success"
+REQUIRED=true recheck "required: a newest run that finishes in time is re-run" 0 "12" \
+  "12:in_progress: 11:completed:success | 12:completed:success 11:completed:success"
+REQUIRED=true recheck "required: an older run still going doesn't matter" 0 "12" \
+  "12:completed:success 11:in_progress:"
+REQUIRED=true recheck "required: an older run still going doesn't use up the wait" 0 "12,22" \
+  "12:completed:success 11:in_progress:" "22:in_progress: | 22:completed:success"
+REQUIRED=true recheck "required: no runs are left alone" 0 "" ""
 
 # --- setup-review-process.sh ---------------------------------------------------
 
@@ -597,7 +615,10 @@ cat >"$sbin/gh" <<'GH'
 #!/usr/bin/env bash
 case "$*" in
   "auth status") ;;
-  "api repos/o/r") jq -n --arg b "$SETUP_BRANCH" '{default_branch: $b, visibility: "public", permissions: {admin: false}}' ;;
+  "api repos/o/r")
+    jq -n --arg b "$SETUP_BRANCH" --arg v "${SETUP_VISIBILITY:-public}" --argjson admin "${SETUP_ADMIN:-false}" \
+      '{default_branch: $b, visibility: $v, permissions: {admin: $admin}}'
+    ;;
   "api user --jq .login") echo tester ;;
   "api repos/o/r/labels/"*) ;;
   "pr list"*) ;;
@@ -609,7 +630,14 @@ case "$*" in
     done
     echo https://github.com/o/r/pull/1
     ;;
-  "api repos/o/r/contents/"*) ;;
+  "api repos/o/r/contents/"*) printf '%s\n' "${SETUP_CALLER:-}" ;;
+  "api repos/o/r/branches/"*"/protection")
+    if [ -n "${SETUP_REQUIRED:-}" ]; then
+      echo '{"required_status_checks": {"contexts": ["Review Marks / Reviews Complete"]}}'
+      exit
+    fi
+    echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
+  "api -X PUT repos/o/r/branches/"*"/protection"*) cat >"$SETUP_PROTECTION" ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
 GH
@@ -729,6 +757,33 @@ has "$setup_out" "doesn't recheck on a push to */stack, release--*, 1.10" &&
   has "$setup_out" "left for a hand edit, with no pull request" &&
   git -C "$c" diff --quiet HEAD "$(git --git-dir="$SETUP_ORIGIN" rev-parse main)"
 setup_check "an older caller's missing bases are flagged" $?
+
+# A private repo's caller has to say the check is required before it is.
+export SETUP_PROTECTION="$tmp/setup-protection.json"
+require_check() { # <name> <visibility> <with> <required?>
+  rm -f "$SETUP_PROTECTION"
+  setup_out=$(PATH="$sbin:$PATH" SETUP_ADMIN=true SETUP_VISIBILITY=$2 \
+    SETUP_CALLER="{ on: { workflow_dispatch: { inputs: { x: { required: true } } } }, jobs: { a: { uses: o/n/.github/workflows/review-marks.yml@main, with: $3 } } }" \
+    bash "$setup" --require o/r 2>&1)
+  if [ "$4" = yes ]; then
+    has "$setup_out" "is now required on main" &&
+      jq -e '.required_status_checks.contexts == ["Review Marks / Reviews Complete"]' "$SETUP_PROTECTION" >/dev/null
+  else
+    has "$setup_out" "required check: not yet. In o/r ($2)" && [ ! -e "$SETUP_PROTECTION" ]
+  fi
+  setup_check "$1" $?
+}
+require_check "a public repo can require the check as it is" public "{}" yes
+require_check "a public repo that opts out can't" public "{ required: false }" no
+require_check "a private repo can't until its caller says so" private "{}" no
+require_check "a private repo can once its caller says so" private "{ required: true }" yes
+setup_out=$(PATH="$sbin:$PATH" SETUP_ADMIN=true SETUP_VISIBILITY=private SETUP_REQUIRED=1 bash "$setup" o/r 2>&1)
+has "$setup_out" "is already required" && has "$setup_out" "warning: In o/r (private)"
+setup_check "a private repo that already requires it without saying so is warned" $?
+rm -f "$SETUP_PROTECTION"
+setup_out=$(PATH="$sbin:$PATH" SETUP_ADMIN=true SETUP_CALLER="jobs: [" bash "$setup" --require o/r 2>&1)
+has "$setup_out" "required check: skipped. Can't read" && [ ! -e "$SETUP_PROTECTION" ]
+setup_check "a caller that can't be read isn't taken for one that says nothing" $?
 
 # --- same-diff.sh on its own ---------------------------------------------------
 

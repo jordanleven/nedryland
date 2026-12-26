@@ -27,8 +27,10 @@
 #    the default branch, once the caller is on it (requiring it before
 #    would block every pull request, the setup one included). That needs
 #    a public repo or a paid plan: on GitHub Free, a private repo has no
-#    branch protection or rulesets, and the API answers 403. --require
-#    and --no-require answer without asking.
+#    branch protection or rulesets, and the API answers 403. A private
+#    repo's caller must pass `required: true` first, or an event that
+#    skips the job would block the pull request. --require and
+#    --no-require answer without asking.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -126,6 +128,25 @@ workflow_branches() { # <bases | push> <file>...
       end
     end
   ' "$@"
+}
+
+# The `required` input the caller on stdin passes to Review Marks: true,
+# false, or nothing when it's unset. Fails when it can't be read.
+caller_required() {
+  command -v ruby >/dev/null || return 1
+  # shellcheck disable=SC2016 # Ruby code, not shell
+  ruby --disable-gems -ryaml -e '
+    begin
+      doc = YAML.safe_load($stdin.read)
+    rescue StandardError
+      exit 1
+    end
+    jobs = doc.is_a?(Hash) ? doc["jobs"] : nil
+    (jobs.is_a?(Hash) ? jobs.values : []).each do |job|
+      next unless job.is_a?(Hash) && job["uses"].to_s.include?("/review-marks.yml@")
+      puts job["with"]["required"] if job["with"].is_a?(Hash) && job["with"].key?("required")
+    end
+  '
 }
 
 # A YAML flow-list entry, always single-quoted, so a name like 1.10,
@@ -354,13 +375,14 @@ fi
 
 # --- 3. The required check -----------------------------------------------------
 
-if ! err=$(gh api "repos/$repo/contents/.github/workflows/review-marks.yml?ref=$default_branch" --silent 2>&1); then
-  case "$err" in
+if ! caller_text=$(gh api "repos/$repo/contents/.github/workflows/review-marks.yml?ref=$default_branch" \
+  -H "Accept: application/vnd.github.raw+json" 2>&1); then
+  case "$caller_text" in
     *"HTTP 404"*)
       echo "required check: not yet; merge the setup pull request, then run this again"
       exit 0
       ;;
-    *) die "can't check for the caller on $default_branch: $err" ;;
+    *) die "can't check for the caller on $default_branch: $caller_text" ;;
   esac
 fi
 
@@ -382,9 +404,23 @@ if ! protection=$(gh api "repos/$repo/branches/$default_branch/protection" 2>"${
   esac
 fi
 
+# Unless `required` is on (the default in a public repo), events that can't
+# change the marks skip the job, and a skipped run hides the check.
+if ! caller_says=$(caller_required <<<"$caller_text"); then
+  echo "required check: skipped. Can't read .github/workflows/review-marks.yml on $default_branch: Ruby isn't installed, or the file isn't valid YAML."
+  exit 0
+fi
+always_reports=false
+if [ "$caller_says" = true ] || { [ "$visibility" = public ] && [ "$caller_says" != false ]; }; then
+  always_reports=true
+fi
+fix_caller="In $repo ($visibility), .github/workflows/review-marks.yml must pass \`required: true\` under its job's \`with:\`, or an event that skips the job would block the pull request."
+[ "$visibility" = public ] || fix_caller="$fix_caller Each pull request event then bills a minute."
+
 if [ -n "$protection" ] &&
   printf '%s' "$protection" | jq -e --arg c "$check_context" '.required_status_checks.contexts // [] | index($c)' >/dev/null; then
   echo "required check: \"$check_context\" is already required"
+  $always_reports || echo "warning: $fix_caller" >&2
   exit 0
 fi
 
@@ -400,6 +436,11 @@ if [ "$require" = ask ]; then
 fi
 if [ "$require" = no ]; then
   echo "required check: skipped"
+  exit 0
+fi
+
+if ! $always_reports; then
+  echo "required check: not yet. $fix_caller Merge that, then run this again."
   exit 0
 fi
 

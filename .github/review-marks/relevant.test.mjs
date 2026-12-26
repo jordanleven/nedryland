@@ -1,4 +1,5 @@
-// Tests which events run Reviews Complete: the `relevant` input's default
+// Tests which events run Reviews Complete, and how its runs queue: the
+// `relevant` and `required` inputs' defaults and the job's own expressions
 // in .github/workflows/review-marks.yml, read with GitHub's own
 // expression evaluator.
 //
@@ -96,22 +97,51 @@ check('a re-run of a skipped event runs', runs({ action: 'ready_for_review', pul
 check('a push is skipped', runs({ ref: 'refs/heads/master' }, { eventName: 'push' }), false);
 check('a re-run push is skipped', runs({}, { eventName: 'push', attempt: '2' }), false);
 
+// A repo that requires the check reports it on every pull request event,
+// since GitHub reads it only from the newest run.
+const requiredDefault = expression('\n      required:');
+const required = (repository) => evaluate(requiredDefault, { github: { event: { repository } } }).coerceString();
+check('a public repo reports every event', required({ private: false }), 'true');
+check('a private repo skips what it can', required({ private: true }), 'false');
+
+// The text after `key` on its line, in the reviews-complete job.
+const job = workflow.slice(workflow.indexOf('\n  reviews-complete:'), workflow.indexOf('\n  recheck-open-prs:'));
+function line(key) {
+  const found = job.split('\n').filter((text) => text.trim().startsWith(`${key}: `));
+  if (found.length !== 1) throw new Error(`${found.length} lines for ${key}`);
+  return found[0].trim().slice(key.length + 2);
+}
+// A value as Actions reads it: text, with each `${{ }}` evaluated.
+const value = (key, context) =>
+  line(key).replace(/\$\{\{(.*?)\}\}/g, (_, source) => evaluate(source, context).coerceString());
+
 // A skipped check counts as passed, so its name must never be the required
 // one; nor may it share a real run's concurrency group.
-const context = (isRelevant) => ({
-  inputs: { relevant: isRelevant },
-  github: { run_id: '99', event: { pull_request: { number: 7 } } },
-});
-const name = expression('\n  reviews-complete:');
-check('the job that runs is Reviews Complete', evaluate(name, context(true)).coerceString(), 'Reviews Complete');
-check('a skipped job has another name', evaluate(name, context(false)).coerceString(), 'Not Needed');
+for (const eventName of ['pull_request_target', 'push']) {
+  for (const isRequired of [true, false]) {
+    for (const isRelevant of eventName === 'push' ? [false] : [true, false]) {
+      const context = {
+        inputs: { required: isRequired, relevant: isRelevant },
+        github: {
+          event_name: eventName,
+          repository: 'o/r',
+          run_id: '99',
+          event: eventName === 'push' ? {} : { pull_request: { number: 7 } },
+        },
+      };
+      const want = eventName === 'pull_request_target' && (isRequired || isRelevant);
+      const when = `${eventName}, ${isRequired ? '' : 'not '}required, ${isRelevant ? '' : 'not '}relevant`;
+      check(`${when}: the job ${want ? 'runs' : 'is skipped'}`, evaluate(line('if'), context).coerceString(), String(want));
+      check(`${when}: its name`, value('name', context), want ? 'Reviews Complete' : 'Not Needed');
+      check(`${when}: its group`, value('group', context), `review-marks-o/r-${want ? '7' : '99'}`);
+      check(`${when}: cancels an older run`, value('cancel-in-progress', context), String(!isRequired));
+      // GitHub rejects `max` together with cancel-in-progress.
+      check(`${when}: its queue`, value('queue', context), isRequired ? 'max' : 'single');
+    }
+  }
+}
 // GitHub shows a skipped job's name expression as written.
-check('its unevaluated name is another name too', name.trim() === 'Reviews Complete', false);
-const group = expression('group: review-marks-${{ github.repository }}');
-check('the group starts at the repository', group.trim(), 'github.repository');
-const key = expression('}}-${{ inputs.relevant');
-check('a real run is grouped by pull request', evaluate(key, context(true)).coerceString(), '7');
-check('a skipped one is grouped by itself', evaluate(key, context(false)).coerceString(), '99');
+check('an unevaluated name is another name too', /^(\$\{\{)?\s*Reviews Complete/.test(line('name')), false);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

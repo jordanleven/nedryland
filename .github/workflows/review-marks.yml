@@ -15,12 +15,18 @@ name: 'Review Marks'
 # the open pull requests into it that could still be green, so none stays
 # green while it's behind.
 #
-# An event that can't change the result skips the job (see the `relevant`
-# input), since even a short run is billed as a whole minute. GitHub
-# counts a skipped check as passed, so a skipped job must never be named
-# Reviews Complete: that would turn a failing required check green. Its
-# name is an expression, which GitHub shows unevaluated on a skipped job,
-# and Reviews Complete keeps its last result.
+# Where the check isn't required, an event that can't change the result
+# skips the job (see the `relevant` input), since in a private repo even a
+# short run is billed as a whole minute. GitHub counts a skipped check as
+# passed, so a skipped job must never be named Reviews Complete: that
+# would turn a failing required check green. Its name is an expression,
+# which GitHub shows unevaluated on a skipped job.
+#
+# Where it is required, every pull request event runs the job (see the
+# `required` input). GitHub reads a required check only from the
+# workflow's newest run for the commit, so a newest run that skipped the
+# job, or was cancelled, would hide the last real result and block the
+# merge.
 #
 # pull_request_target hands a writable token to any pull request. That's
 # safe here only because no job checks out or runs the pull request's
@@ -48,6 +54,17 @@ on:
           untouched.
         type: string
         default: dependabot
+      # Runs are free in a public repo, so there it's always safe to say yes.
+      # The job reads it beside `relevant`, rather than `relevant` reading
+      # it: GitHub doesn't say one input's default can use another's.
+      required:
+        description: >-
+          Whether the repo may require this check, so every pull request
+          event must report it. Defaults to true in a public repo. Set it
+          to true in a private one that requires the check; each event
+          then bills a minute.
+        type: boolean
+        default: ${{ !github.event.repository.private }}
       # Here rather than in the job's `if`, since the job's name and
       # concurrency group need the same answer. It lists what is known not
       # to matter, so an event it doesn't know runs the job:
@@ -103,15 +120,24 @@ permissions: {}
 jobs:
   reviews-complete:
     # Never Reviews Complete when skipped; see the top of this file.
-    name: ${{ inputs.relevant && 'Reviews Complete' || 'Not Needed' }}
-    if: inputs.relevant
+    # The name, the `if` and the group must all use the same condition.
+    name: ${{ (inputs.relevant || inputs.required && github.event_name == 'pull_request_target') && 'Reviews Complete' || 'Not Needed' }}
+    if: inputs.relevant || inputs.required && github.event_name == 'pull_request_target'
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    # A newer event decides for itself. One that's skipped decides nothing,
-    # so it gets a group of its own and can't cancel a real run.
+    # One at a time, so an older run can't sync stale labels over a newer
+    # one's. A skipped run decides nothing, so it gets a group of its own
+    # and can't cancel a real one.
+    #
+    # Where the check is required, runs queue and none is cancelled: jobs
+    # can reach the group out of order, so an older run could cancel the
+    # newest, the only one GitHub reads. Elsewhere a newer run cancels an
+    # older one, which saves minutes. GitHub rejects `queue: max` together
+    # with cancel-in-progress, so the two must stay opposites.
     concurrency:
-      group: review-marks-${{ github.repository }}-${{ inputs.relevant && github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
+      group: review-marks-${{ github.repository }}-${{ (inputs.relevant || inputs.required && github.event_name == 'pull_request_target') && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ !inputs.required }}
+      queue: ${{ inputs.required && 'max' || 'single' }}
     # Labels and comments on a pull request take pull-requests access;
     # contents: read lets the bare fetch work on a private repo.
     permissions:
@@ -167,5 +193,8 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_BRANCH: ${{ github.ref_name }}
           FORCED: ${{ github.event.forced }}
+          REQUIRED: ${{ inputs.required }}
+          # Runs queue where the check is required, so give them longer.
+          RECHECK_WAIT: ${{ inputs.required && '180' || '90' }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
         run: bash nedryland/.github/review-marks/recheck-open-prs.sh

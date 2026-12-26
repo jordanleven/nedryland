@@ -214,9 +214,11 @@ In a repo with the Review Marks workflow (see
 `docs/review-process.md` in this skill's repo), Reviews Complete syncs
 all three whenever a commit, a Status edit or one of these labels could
 change them, so you only write Status lines; a label you add by hand is
-removed if Status doesn't back it. Marking a PR ready or editing its
-title doesn't start it; to retry it, re-run its last run. Without the
-workflow, add and remove them yourself:
+removed if Status doesn't back it. In a private repo, marking a PR ready
+or editing its title doesn't start it. To retry it, re-run the PR's
+newest Review Marks run, even one that was skipped: where the check is
+required, GitHub ignores older ones. Without the workflow, add and remove
+the labels yourself:
 
 ```
 gh pr edit <n> --add-label <label> ||

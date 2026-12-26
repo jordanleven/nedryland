@@ -112,8 +112,11 @@ Complete**:
 - passes Dependabot PRs untouched (the `exempt-authors` input).
 
 **When it runs.** GitHub bills each job in a private repo as at least a
-minute, so both jobs use `ubuntu-slim`, the cheapest runner, and an event
-that can't change the marks skips the job, which costs nothing:
+minute, so both jobs use `ubuntu-slim`, the cheapest runner. In a private
+repo, an event that can't change the marks skips the job, which costs
+nothing, as this table shows. In a public repo runs are free, and every
+pull request event the caller lists runs the job (see **Where the check
+is required**).
 
 | Event | Runs? |
 | --- | --- |
@@ -122,7 +125,7 @@ that can't change the marks skips the job, which costs nothing:
 | Title edit | No |
 | Label added or removed | Only `agent-reviewed`, `jordan-reviewed` or `curated` |
 | Marked ready, or back to draft | No: drafts are checked the same way |
-| Push to a base the caller lists | One recheck job, which re-runs each open PR's last real run unless it already failed (a forced push re-runs them all) |
+| Push to a base the caller lists | One recheck job, which re-runs each open PR's newest run unless its last result was a failure (a forced push re-runs them all) |
 | A re-run by hand | Always |
 
 Labels the workflow sets itself start nothing: GitHub doesn't trigger
@@ -138,9 +141,35 @@ into such a branch.
 
 GitHub counts a skipped check as passed, so a skipped job never reports
 as Reviews Complete. It shows on the PR as skipped, under its unevaluated
-name (`inputs.relevant && 'Reviews Complete' || 'Not Needed'`), and
-Reviews Complete keeps its last result. Don't put an `if:` or a
-`concurrency:` in the caller.
+name (`(inputs.relevant || ...) && 'Reviews Complete' || 'Not Needed'`).
+Don't put an `if:` or a `concurrency:` in the caller.
+
+**Where the check is required.** GitHub reads a required check only from
+the workflow's [newest run for the
+commit](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks).
+If that run skipped the job or was cancelled, the last real result is
+hidden and the PR is blocked with "Expected, waiting for status to be
+reported". So with the `required` input on:
+
+- every pull request event runs the job;
+- a PR's runs queue, and none cancels another;
+- after a push to the base, the recheck goes by each PR's newest run. If
+  that one is still going after three minutes, the recheck fails and names
+  the PR, so re-run it by hand.
+
+`required` is on by default in a public repo, whether or not the check is
+required there. A private repo that requires the check must pass
+`required: true` in its caller, and pays a minute for each event; the
+setup script won't require the check there without it.
+
+To unblock a PR by hand, re-run its newest Review Marks run. Re-running
+an older one doesn't help, even if it passes.
+
+One case is left: a PR whose own head branch is a base the caller lists,
+such as `release--1.2` into master. A push to it also starts a recheck
+run on the same commit, which reports no Reviews Complete and may be the
+newest. If that blocks the PR, any later event on it, such as adding a
+label, reports the check again.
 
 Run the tests with `bash .github/review-marks/test.sh`, and the filter's
 with `.github/review-marks/relevant.test.mjs` (its header says how).
@@ -173,7 +202,8 @@ scripts/setup-review-process.sh <owner/repo>
 3. Review and merge that PR like any other.
 4. Run the script again. On a public repo, or a private one on a paid
    plan, it offers to make **Review Marks / Reviews Complete** a required
-   check (`--require` or `--no-require` answer without asking). Admins
+   check (`--require` or `--no-require` answer without asking). A private
+   repo's caller must pass `required: true` first. Admins
    aren't enforced, so Jordan can still bypass it.
 
 Every step checks first, so running it again is safe.
