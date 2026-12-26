@@ -1,0 +1,2 @@
+previews: nothing is serving #23 yet, so there's nothing to open; serve-prs.sh 23 would serve it on 3123
+To look at #23, ask the tech lead to serve it, or run <repo>/skills/tech-lead/serve-prs.sh 23 here (--stop 23 when done)

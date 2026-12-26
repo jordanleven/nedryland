@@ -1,0 +1,20 @@
+[1mWORKTREE      BRANCH             PORT PR        STATUS CHECKS  REBASED CURATED NEXT          COMMIT                                         URL[0m
+pr-12-serve   feat--gift-shop    3112 [36m#12      [0m [32mReady [0m [32mPass   [0m [32mYes    [0m [32mYes    [0m [1m[36mYou (merge)  [0m feat: Restock the gift shop                    http://localhost:3112
+tour-map      feat--tour-map     3114 [36m#14      [0m [2mDraft [0m [32mPass   [0m [32mYes    [0m [1;31mNo     [0m [1m[36mYou (look)   [0m feat: Colour the tour map                      http://localhost:3114
+night-lights  feat--night-lights 3118 [36m#18      [0m [32mReady [0m [33mRunning[0m [32mYes    [0m [32mYes    [0m [33mCI           [0m feat: Dim the lights at night                  http://localhost:3118
+freezer-doors fix--freezer-doors 3115 [36m#15      [0m [32mReady [0m [1;31mFail   [0m [32mYes    [0m [2m-      [0m Agents        fix: Keep the freezer doors shut when the pow… http://localhost:3115
+goat-pen      feat--goat-pen     3131 [36m#31      [0m [2mDraft [0m [32mPass   [0m [32mYes    [0m [2m-      [0m Lead (curate) feat: Give the goats more room                 http://localhost:3131
+[2mmain checkout main               3001 -                                                      feat: Open the visitor-center                  http://localhost:3001[0m
+[2mlab           1cd718b (detached) 3005 -                                                      chore: Try something in the lab                http://localhost:3005[0m
+[2mamber         feat--amber-labels 3109 merged #9                                              feat: Label the amber samples                  http://localhost:3109[0m
+[2mhelipad       feat--helipad      3128 -                                                      feat: Open the visitor-center                  http://localhost:3128[0m
+
+[1mOpen PRs not running locally[0m
+[1mPR  STATUS REVIEW   PORT       BRANCH              TITLE[0m
+[36m#23[0m [32mReady [0m [32mApproved[0m ]8;;http://localhost:3123\3123]8;;\       feat--jeep-tracker  <img src=x onerror="document.title=1"> Track the <b>Jeeps</b>
+[36m#24[0m [32mReady [0m No       [2mNo preview[0m docs--visitor-guide Write the Visitor Guide
+[36m#27[0m [32mReady [0m [33mMismatch[0m ]8;;http://localhost:3127\3127]8;;\       main                Translate the Signs
+[36m#30[0m [32mReady [0m [32mApproved[0m ]8;;http://localhost:3002\3002]8;;\       feat--fence-colour  Paint the Fence
+[36m#25[0m [2mDraft [0m [32mApproved[0m -          feat--ice-cream     Serve the Ice Cream First
+[2mTo look at #23, ask the tech lead to serve it, or run <repo>/skills/tech-lead/serve-prs.sh 23 here (--stop 23 when done)[0m
+[2mpreviews: serve-prs.sh 25 refuses: bad port (3000)[0m

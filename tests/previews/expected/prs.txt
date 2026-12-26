@@ -1,0 +1,18 @@
+PORT   WORKTREE                   PR           STATUS CHECKS  COMMIT                                         BRANCH             URL
+3112   pr-12-serve                #12          ready  pass    feat: Restock the gift shop                    feat--gift-shop    http://localhost:3112
+3114   tour-map                   #14          draft  pass    feat: Colour the tour map                      feat--tour-map     http://localhost:3114
+3115   freezer-doors              #15          ready  fail    fix: Keep the freezer doors shut when the powe fix--freezer-doors http://localhost:3115
+3118   night-lights               #18          ready  running feat: Dim the lights at night                  feat--night-lights http://localhost:3118
+3131   goat-pen                   #31          draft  pass    feat: Give the goats more room                 feat--goat-pen     http://localhost:3131
+3001   main checkout              -                           feat: Open the visitor-center                  main               http://localhost:3001
+3005   lab                        -                           chore: Try something in the lab                1cd718b (detached) http://localhost:3005
+3109   amber                      merged #9                   feat: Label the amber samples                  feat--amber-labels http://localhost:3109
+3128   helipad                    -                           feat: Open the visitor-center                  feat--helipad      http://localhost:3128
+
+PR  STATUS REVIEW   PORT BRANCH              TITLE
+#23 ready  approved 3123 feat--jeep-tracker  <img src=x onerror="document.title=1"> Track the <b>Jeeps</b>
+#24 ready  no       none docs--visitor-guide Write the Visitor Guide
+#27 ready  mismatch 3127 main                Translate the Signs
+#30 ready  approved 3002 feat--fence-colour  Paint the Fence
+#25 draft  approved -    feat--ice-cream     Serve the Ice Cream First
+previews: serve-prs.sh 25 refuses: bad port (3000)

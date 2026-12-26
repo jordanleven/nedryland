@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# A fake lsof: the listening servers are the "<pid> <port>[,<port>] <cwd>"
+# lines in $FAKE_WORLD/servers. Answers only the calls previews and
+# serve-prs.sh make.
+set -euo pipefail
+pid="" cwd=0 port="" terse=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) pid=$2; shift ;;
+    -d) cwd=1; shift ;;
+    -t) terse=1 ;;
+    -iTCP:*) port=${1#-iTCP:} ;;
+  esac
+  shift
+done
+[ "$terse" = 1 ] || [ "$cwd" = 1 ] || echo "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME"
+while read -r p ports dir; do
+  [ -z "$pid" ] || [ "$pid" = "$p" ] || continue
+  if [ "$cwd" = 1 ]; then
+    printf 'p%s\nfcwd\nn%s\n' "$p" "$dir"
+    continue
+  fi
+  for one in ${ports//,/ }; do
+    [ -z "$port" ] || [ "$port" = "$one" ] || continue
+    if [ "$terse" = 1 ]; then echo "$p"
+    else echo "node $p dennis 20u IPv6 0x0 0t0 TCP *:$one (LISTEN)"; fi
+  done
+done <"$FAKE_WORLD/servers"

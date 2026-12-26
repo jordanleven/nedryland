@@ -267,6 +267,14 @@ install_gh_cli() {
   fi
 }
 
+install_jq() {
+  # `previews` needs it. Newer versions of macOS ship it.
+  if ! command_does_exist jq
+  then
+    brew install jq
+  fi
+}
+
 install_cmux_theme() {
   cmux_config="$HOME/.config/cmux/cmux.json"
   cmux_theme_source="$install_current_directory/themes/Nedryland.cmux.json"
@@ -457,6 +465,7 @@ nedryland_init() {
   run_install_step "custom GOPATH" install_custom_go_path || return $?
   run_install_step "Nedryland greeting" install_nedryland_greeting || return $?
   run_install_step "GitHub CLI" install_gh_cli || return $?
+  run_install_step "jq" install_jq || return $?
   run_install_step "shared skills" install_shared_skills || return $?
   run_install_step "cmux theme" install_cmux_theme || return $?
   run_install_step "Ghostty theme" install_ghostty_theme || return $?

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# A fake gh: answers the calls previews and pr-status.sh make with the
+# made-up PRs in $FAKE_WORLD/prs/<repo>.json, which holds previews' own
+# query's answer, and fails when there's no such file.
+set -euo pipefail
+args=$*
+name=${GH_REPO:-} name=${name##*/} filter="" number=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    name=*) [ "${1#name=}" = '{repo}' ] || name=${1#name=} ;;
+    number=*) number=${1#number=} ;;
+    --jq) filter=$2; shift ;;
+  esac
+  shift
+done
+file="$FAKE_WORLD/prs/$name.json"
+[ -n "$name" ] && [ -f "$file" ] || { echo "gh: no fixture" >&2; exit 1; }
+answer() { # <filter>: the call's answer, through its --jq
+  jq "$1" "$file" | if [ -n "$filter" ]; then jq -r "$filter"; else cat; fi
+}
+case "$args" in
+  "pr list --state open"*)
+    answer '[.data.repository.open.nodes[] | {number, title, isDraft, headRefOid, baseRefName, body, isCrossRepository,
+      labels: .labels.nodes, statusCheckRollup: [.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]
+        | . + {workflowName: .checkSuite.workflowRun.workflow.name}]}]'
+    ;;
+  # Nothing here is stacked, so no base has a history.
+  *timelineItems*)
+    answer "[.data.repository.open.nodes[] | select(.number == $number)][0]
+      | {data: {repository: {pullRequest: {createdAt: \"2026-01-02T03:04:05Z\", baseRefName, headRefName, timelineItems: {nodes: []}}}}}"
+    ;;
+  *nameWithOwner*)
+    answer "{data: {viewer: .data.viewer, repository: {nameWithOwner: \"example/$name\",
+      pullRequests: {nodes: [.data.repository.open.nodes[] | {number, baseRefName, editor: null, author: {login: \"dennis\"}}]}}}}"
+    ;;
+  "api graphql"*) answer . ;;
+  *"/comments?"*)
+    number=${args#*issues/} number=${number%%/*}
+    answer "[.data.repository.open.nodes[] | select(.number == $number) | .comments.nodes[]
+      | {user: {login: .author.login}, body, created_at: \"2026-01-02T03:04:05Z\"}]"
+    ;;
+  *"/contents/.github/workflows"*) echo 1 ;;
+  *) echo "gh: unexpected call: $args" >&2; exit 1 ;;
+esac

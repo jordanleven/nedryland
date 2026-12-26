@@ -1,0 +1,3 @@
+PORT   WORKTREE                   PR           STATUS CHECKS  COMMIT                                         BRANCH URL
+3400   main checkout              -                           feat: Open the weather-station                 main   http://localhost:3400
+previews: couldn't load PRs for example/weather-station from gh, so the PR columns are empty

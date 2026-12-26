@@ -1,9 +1,10 @@
 #!/bin/zsh
 
 # Lists local Node and Python dev servers: port, worktree, branch, its
-# PR when the worktree's HEAD is a PR's head, the PR's draft/ready state
-# and checks, the latest commit and a URL. A detached worktree (an
-# agent's) shows the branch of the open PR on its HEAD, else a local or
+# PR when the worktree's HEAD is a PR's head, or is on the PR's branch
+# with only local commits on top or the same change rebased, the PR's
+# draft/ready state and checks, the latest commit and a URL. A detached
+# worktree (an agent's) shows the branch of the open PR on its HEAD, else a local or
 # remote branch at HEAD, else its short SHA marked "(detached)". Inside
 # a git repo it shows the
 # servers running from that repo's worktrees, sorted by PR number, with
@@ -14,15 +15,17 @@
 # and the commit shrinks or goes, then the branch shrinks, before the
 # worktree is clipped. There it
 # also shows whether each PR is rebased and curated, and who it's
-# waiting on, with PRs waiting on you first. --wide keeps every column,
-# and --watch redraws the table every 60 seconds, or every N with
-# --watch N, fetching base branches at most every 5 minutes. Each server
+# waiting on, with PRs waiting on you first. Those, the review and the
+# checks are tech-lead's pr-status.sh's, so the two always agree. It
+# fetches the open PRs' heads and base branches from origin. --wide keeps
+# every column, and --watch redraws the table every 60 seconds, or every N
+# with --watch N. Each server
 # shows its lowest port; its other ports show too, unless above 9999
 # (Vite's HMR and devtools sockets).
 #
 # Under the table, a second section lists open PRs worth a local look
 # that no listed server serves: ready PRs, and drafts whose head is
-# approved (a `- /code-review: approved on <head>` Status line; the
+# approved (by the Status lines, as pr-status.sh reads them; the
 # agent-reviewed label alone doesn't count, and a ready PR with the label
 # but no approval shows as a mismatch). Each row shows the PR, its state,
 # whether its head is approved, its branch and title, and its review
@@ -42,6 +45,13 @@
 # its lockfile). A lockfile change alone is previewable, since it changes
 # what's installed. A dim line under it shows how to serve the first one
 # with tech-lead's serve-prs.sh.
+#
+# --json prints everything the table shows as JSON, and more, such as
+# every open PR and its URL; docs/previews-json.md has the fields. The
+# table and --open read that same JSON, so they can't disagree. --json
+# --all covers every project instead of this one: each repo a listed
+# server runs from, plus each folder in previews.project. It's what the
+# Chrome extension in chrome/previews runs.
 #
 # --open <n> opens a server in a browser instead of printing the table.
 # <n> is a PR number, looked up among the running servers first (by the
@@ -63,11 +73,17 @@
 #                        repeat it (git config --add) for more. Any value
 #                        replaces the built-in list.
 #   previews.browser     the app --open uses, default "Google Chrome"
+#   previews.project     (global only) a folder --json --all always includes: a
+#                        checkout even with no server running, or one
+#                        outside git for the servers in it; repeat it
+#                        for more
 #
 # This command was called devports. `devports` still works as an alias
 # of `previews`, but it's deprecated; use `previews`.
 
 PREVIEWS_USAGE="Usage: previews [-R owner/repo] [--no-pr] [--no-color] [--no-clear] [--wide] [--watch [seconds]] [--prs]
+       previews [-R owner/repo] [--no-pr] --json
+       previews [--no-pr] --json --all
        previews [-R owner/repo] --open <pr-or-port | #pr | :port>"
 
 # This file's directory, for the serve-prs.sh next to it in this repo.
@@ -170,56 +186,104 @@ previews_start_hint() {
   print -r -- "To look at #$n, ask the tech lead to serve it, or run ${script/#$HOME/~} $n here (--stop $n when done)"
 }
 
-# Prints the table, header first, then the open PRs not running
-# locally. Takes show_pr, use_color, tty, fit, cols, repo,
-# repo_common_dir, main_worktree, the remote that points at repo (empty
-# for none), whether to fetch the PRs' base branches from it, and
-# whether to list the open PRs off a terminal (--prs), and returns 1
-# when the GitHub lookup failed, after printing the table without PR
-# details. With a 12th argument of 1 (for --open, off a
-# terminal) it prints records instead of the tables, split on \x1f:
-# "run", port, PR label ("-" for none) for each server; "stale", PR
-# number, port and branch for each open PR a server serves on its branch
-# but not at its head (an older commit; only for a PR whose head is in
-# repo); then "pv", PR number, port (0 for No preview) and branch for
-# each open PR below it.
-previews_table() {
+# Prints how a server's commit stands to its PR's head: head, ahead (local
+# commits not pushed yet), behind (an older commit), same (rebased or
+# curated locally, with the same change by same-diff.sh) or different.
+# Prints nothing when the head was never fetched, so nobody can tell.
+# Takes a folder in the repo, the server's commit, the head, the PR's base
+# and that base's history from pr-status.sh.
+previews_compare() {
+  if [[ $2 == $3 ]]
+  then
+    print head
+  elif ! git -C "$1" cat-file -e "$3^{commit}" 2>/dev/null
+  then
+    return 0
+  elif git -C "$1" merge-base --is-ancestor "$3" "$2" 2>/dev/null
+  then
+    print ahead
+  elif git -C "$1" merge-base --is-ancestor "$2" "$3" 2>/dev/null
+  then
+    print behind
+  elif (cd -q "$1" && bash -c '. "$1" && shift && sd_same_diff "$@"' same-diff \
+    "$PREVIEWS_DIR/../skills/curate-commits/same-diff.sh" "$4" "$3" "$2" "$5" >/dev/null 2>&1)
+  then
+    print same
+  else
+    print different
+  fi
+}
+
+# Prints tech-lead's pr-status.sh's JSON for the open PRs of repo, or
+# "failed: <why>". It runs in $PWD, a checkout whose origin is repo, and
+# fetches the PRs' heads and base branches, without ever prompting for
+# credentials.
+previews_pr_status() {
   emulate -L zsh
 
-  local -i show_pr=$1 use_color=$2 tty=$3 fit=$4 cols=$5
-  local repo="$6" repo_common_dir="$7" main_worktree="$8" remote="$9"
-  local -i do_fetch=${10:-1} show_previews=${11:-0} emit=${12:-0}
-  local -i failed=0
-
-  # Empty when color is off, so the same printf serves both modes.
-  local -A c
-  if (( use_color ))
+  local out cache=${XDG_CACHE_HOME:-$HOME/.cache}/nedryland/diffs
+  local -a lines answers
+  # Hashes of the changes it compared, kept for a month, since working them
+  # out again is most of what makes it slow.
+  # The folder is named after same-diff.sh and git, since the hashes depend
+  # on both.
+  find "$cache" -type f -mtime +30 -delete 2>/dev/null
+  cache+=/$({ git --version; cat "$PREVIEWS_DIR/../skills/curate-commits/same-diff.sh" } | git hash-object --stdin)
+  mkdir -p "$cache" 2>/dev/null
+  [[ -w $cache ]] || cache=
+  out=$(SD_CACHE="$cache" GH_REPO="$1" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-ssh -o BatchMode=yes} FETCH_TIMEOUT=${FETCH_TIMEOUT:-20} \
+    "$PREVIEWS_DIR/../skills/tech-lead/pr-status.sh" --json 2>&1)
+  local -i rc=$?
+  # The JSON is one line. Any other line is a warning, or why it failed.
+  lines=(${(f)out})
+  answers=(${(M)lines:#\[*})
+  if (( rc == 0 && ${#answers} ))
   then
-    c=(reset $'\e[0m' bold $'\e[1m' dim $'\e[2m' uline $'\e[4m'
-       green $'\e[32m' red $'\e[1;31m' yellow $'\e[33m' cyan $'\e[36m')
+    print -r -- "$answers[-1]"
+  else
+    lines=(${lines:#warning:*})
+    print -r -- "failed: ${lines[-1]:-pr-status.sh gave no answer}"
   fi
+}
 
-  # One GraphQL query maps head SHA -> PR label, matching on the exact
-  # head SHA (not `--search <sha>`, which also hits any PR that merely
-  # contains the commit, e.g. a PR stacked on top). Open PRs win over
-  # merged ones, and carry draft/ready, their base branch (for a stacked
-  # PR, the PR below it) and a one-word check summary: fail beats running
-  # beats pass; no checks at all leaves it blank. Each check counts by its
-  # latest run on the head (per workflow and name, or per status context),
-  # since the rollup keeps superseded runs too. SKIPPED and NEUTRAL runs
-  # decide only when the check has no other run, and a latest run that
-  # was cancelled (job timeouts included) counts as running within 5
-  # minutes of completing, and as fail after, unless a newer skipped or
-  # neutral run superseded it. On a terminal, CURATED
-  # is Yes when one of the viewer's comments is curate-commits' exact
-  # marker for the head's full SHA, as pr-status.sh reads it (among the
-  # PR's last 100 comments here), No when the viewer's only markers are
-  # for other commits, and "-" with none (not every repo curates), and
-  # NEXT reads the body's latest /code-review
-  # line on the head and whether the base branch has GitHub workflows.
-  # Review lines count only under `## Status`, outside fenced code and
-  # matched to the end of the line, the same rules as tech-lead's
-  # pr-status.sh.
+# Prints each Node or Python process that listens on a port, as its pid,
+# cwd and common git directory (empty outside a repo), split on \x1f.
+previews_scan() {
+  emulate -L zsh
+
+  local pid cwd
+  for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
+  do
+    cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+    # An unreadable cwd would make git fall back to $PWD, so skip the pid.
+    [[ -n $cwd ]] || continue
+    print -r -- "$pid"$'\x1f'"$cwd"$'\x1f'"$(previews_git_common_dir "$cwd")"
+  done
+}
+
+# Prints one project as JSON: its servers and its open PRs. This is the
+# only place previews gathers anything; the table, --open and --json all
+# read what it prints. docs/previews-json.md describes the fields. Takes
+# show_pr, whether to work out what's previewable and ask serve-prs.sh
+# for review ports, whether to fetch the PRs' base branches when
+# pr-status.sh can't, repo, repo_common_dir (empty lists every server),
+# main_worktree, the remote that points at repo (empty for none)
+# and previews_scan's output. Run it from inside the project.
+previews_data() {
+  emulate -L zsh
+
+  local -i show_pr=$1 want_previews=$2 do_fetch=$3
+  local repo="$4" repo_common_dir="$5" main_worktree="$6" remote="$7" scan="$8"
+  local prs_loaded=off
+
+  # One GraphQL query gives the PRs. A server at a PR's exact head shows it
+  # (not `--search <sha>`, which also hits any PR that merely contains the
+  # commit, e.g. a PR stacked on top). Open PRs win over merged ones, and
+  # carry draft/ready, their base branch (for a stacked PR, the PR below
+  # it) and their checks, summed up by checks.jq as pr-status.sh does.
+  # What they're waiting on, the review and whether they're curated come
+  # from pr-status.sh itself, which runs at the same time. It needs a
+  # checkout whose origin is repo, so with -R elsewhere they stay empty.
   # Each open PR's review port starts from the port in its body's first
   # `Local:` line, found as serve-prs.sh finds it (on the raw body).
   # For the section below the table, "Nothing on the site changes" in
@@ -230,25 +294,32 @@ previews_table() {
   # REBASED compares each open PR with its base branch's tip on the
   # remote for repo, so just those branches are fetched, without ever
   # prompting for credentials.
-  local -i show_review=$(( tty && show_pr ))
-  local -A prs pr_states pr_bases pr_branches pr_forks pr_checks pr_curated pr_verdicts pr_workflows pv_lines pv_files
+  local -A open_prs merged_prs merged_titles pr_bases pr_checks pr_marked pr_curated pr_nexts pr_reviews pr_histories pr_heads pv_lines pv_files
   local -a pv_numbers
-  local line pulls
+  local line pulls n sha pr_status status_err
+  local -i status_fd=0
   local -a fields
+  if (( show_pr )) && [[ $remote == origin ]]
+  then
+    exec {status_fd}< <(previews_pr_status "$repo")
+  elif (( show_pr ))
+  then
+    status_err="it only runs in a checkout whose origin is $repo"
+  fi
   if (( show_pr ))
   then
-    if pulls=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -f query='
+    prs_loaded=loaded
+    if pulls=$(setopt pipe_fail; gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -f query='
       query($owner: String!, $name: String!) {
         viewer { login }
         repository(owner: $owner, name: $name) {
           merged: pullRequests(states: MERGED, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
-            nodes { number headRefOid }
+            nodes { number headRefOid title }
           }
           open: pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
             nodes {
               number headRefOid headRefName isCrossRepository isDraft baseRefName body title changedFiles
               files(first: 100) { nodes { path additions deletions } }
-              baseRef { target { ... on Commit { tree { entries { name type object { ... on Tree { entries { name type } } } } } } } }
               labels(first: 20) { nodes { name } }
               comments(last: 100) { nodes { author { login } body } }
               commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
@@ -261,51 +332,16 @@ previews_table() {
             }
           }
         }
-      }' --jq '
-      def ts: if . == null or . == "" or startswith("0001-") then null else . end;
+      }' 2>/dev/null | jq -r -L "$PREVIEWS_DIR/../skills/tech-lead" 'include "checks";
       .data.viewer.login as $me
-      | (.data.repository.merged.nodes[] | "merged \(.headRefOid) \(.number)"),
+      | (.data.repository.merged.nodes[] | "merged \(.headRefOid) \(.number) \(.title)"),
       (.data.repository.open.nodes[] | .headRefOid as $head
       | ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
-          | {k: (if .__typename == "StatusContext" then "s:\(.context)"
-                 else "c:\(.checkSuite.workflowRun.workflow.name // "")\u001f\(.name)" end),
-             t: ((if .__typename == "StatusContext" then (.createdAt | ts) // (.startedAt | ts)
-                  else (.startedAt | ts) // (.completedAt | ts) end) // "9999"),
-             v: (if .__typename == "StatusContext" then .state
-                 elif .status != "COMPLETED" then "PENDING"
-                 else (.conclusion // "") end),
-             r: ((.completedAt | ts) as $t | $t != null and (now - ($t | fromdateiso8601)) < 300)}]
-        | group_by(.k)
-        | map(max_by(.t) as $newest
-              | (map(select(.v | IN("SKIPPED","NEUTRAL") | not)) | if length > 0 then max_by(.t) else null end) as $real
-              | if $real == null then $newest
-                elif $real.v == "CANCELLED" and ($newest.v | IN("SKIPPED","NEUTRAL")) and $newest.t > $real.t then $newest
-                else $real end
-              | if .v == "CANCELLED" then (if .r then "PENDING" else "FAILURE" end) else .v end
-              | if IN("SUCCESS","NEUTRAL","SKIPPED") then "pass"
-                elif IN("PENDING","EXPECTED","") then "running"
-                else "fail" end)) as $c
+          | {name, context, conclusion, state, completedAt, startedAt: (.startedAt // .createdAt),
+             workflowName: .checkSuite.workflowRun.workflow.name}] | checks_summary) as $checks
       | ([.comments.nodes[] | select(.author.login == $me) | .body // "" | gsub("\r"; "")
           | select(startswith("<!-- curate-commits -->\n"))]
-         | if index("<!-- curate-commits -->\nCurated for main at \($head).") != null then "yes"
-           elif length > 0 then "no" else "none" end) as $curated
-      | ((.body // "") | gsub("\r"; "") | split("\n")
-          | reduce .[] as $l ({in: false, fence: null, lines: []};
-              if .fence != null then
-                (($l | capture("^ {0,3}(?<f>`+|~+)\\s*$") | .f) // "") as $f
-                | .fence as $open
-                | if ($f | startswith($open.c)) and ($f | length) >= $open.n
-                  then .fence = null else . end
-              elif ($l | test("^ {0,3}(```|~~~)")) then
-                ($l | capture("^ {0,3}(?<f>`+|~+)") | .f) as $f
-                | .fence = {c: $f[0:1], n: ($f | length)}
-              elif ($l | test("^#{1,2}(\\s|$)")) then
-                .in = ($l | test("^##\\s+Status\\s*$"; "i"))
-              elif .in then .lines += [$l]
-              else . end)
-          | [.lines[] | capture("^\\s*- /code-review( \\(agent [^)]+\\))?: (?<v>approved|changes requested|blockers) on (?<sha>[0-9a-f]{7,40})\\.?\\s*$"; "i")
-             | select(.sha | ascii_downcase | . as $sha | $head | ascii_downcase | startswith($sha)) | .v | ascii_downcase | gsub(" "; "-")]
-          | last // "none") as $verdict
+         | if length > 0 then "no" else "none" end) as $curated
       | ((.body // "") | gsub("\r"; "") | gsub("(?s)<!--.*?-->"; "") | gsub("(?s)<!--.*$"; "") | split("\n")
           | reduce .[] as $l ({in: false, hit: false, fence: null};
               if .fence != null then
@@ -324,9 +360,9 @@ previews_table() {
           | map(select(test("^\\s*([-*+]\\s*)?(\\*\\*)?Local:"; "i"))) | first // ""
           | (capture("https?://(localhost|127\\.0\\.0\\.1):(?<p>[0-9]+)") | .p) // "-") as $local_port
       | .number as $n
-      | ("preview \($n) \(if .isDraft then "draft" else "ready" end) \($verdict) \(if ([.labels.nodes[].name] | index("agent-reviewed")) != null then "labeled" else "none" end) \(if $static then "static" else "app" end) \(.changedFiles) \(if .isCrossRepository then "fork" else "repo" end) \($local_port) \($head) \(.headRefName) \(.title)",
+      | ("preview \($n) \(if .isDraft then "draft" else "ready" end) \(if ([.labels.nodes[].name] | index("agent-reviewed")) != null then "labeled" else "none" end) \(if $static then "static" else "app" end) \(.changedFiles) \(if .isCrossRepository then "fork" else "repo" end) \($local_port) \($head) \(.headRefName) \(.title)",
          (.files.nodes[]? | "file \($n) \(.additions) \(.deletions) \(.path)"),
-         "open \($head) \(.number) \(if .isDraft then "draft" else "ready" end) \(.baseRefName) \(.headRefName) \(if .isCrossRepository then "fork" else "repo" end) \($curated) \($verdict) \(if ([.baseRef.target.tree.entries[]? | select(.name == ".github" and .type == "tree") | .object.entries[]? | select(.name == "workflows" and .type == "tree")] | length) > 0 then "workflows" else "none" end) \(if ($c | index("fail")) then "fail" elif ($c | index("running")) then "running" elif ($c | length) > 0 then "pass" else "" end)"))' 2>/dev/null)
+         "open \($head) \(.number) \(.baseRefName) \($curated) \($checks)"))' 2>/dev/null)
     then
       for line in ${(f)pulls}
       do
@@ -344,22 +380,21 @@ previews_table() {
             continue
             ;;
         esac
+        # PRs are keyed by number here, and the head SHA gives the number.
+        sha=$fields[2] n=$fields[3]
         if [[ $fields[1] == merged ]]
         then
-          prs[$fields[2]]="merged #$fields[3]"
+          merged_prs[$sha]=$n
+          merged_titles[$n]=${(j: :)fields[4,-1]}
           continue
         fi
-        prs[$fields[2]]="#$fields[3]"
-        pr_states[$fields[2]]=$fields[4]
-        pr_bases[$fields[2]]=$fields[5]
-        pr_branches[$fields[2]]=$fields[6]
-        pr_forks[$fields[2]]=$fields[7]
-        pr_curated[$fields[2]]=$fields[8]
-        pr_verdicts[$fields[2]]=$fields[9]
-        pr_workflows[$fields[2]]=$fields[10]
-        pr_checks[$fields[2]]=$fields[11]
+        open_prs[$sha]=$n
+        pr_bases[$n]=$fields[4]
+        pr_marked[$n]=$fields[5]
+        pr_checks[$n]=${fields[6]#-}
+        pr_heads[$n]=$sha
       done
-      if (( show_review && do_fetch )) && [[ -n $remote ]] && (( ${#pr_bases} ))
+      if (( do_fetch && ! status_fd )) && [[ -n $remote ]] && (( ${#pr_bases} ))
       then
         local base
         local -a refspecs
@@ -371,7 +406,41 @@ previews_table() {
           git fetch --quiet --no-tags "$remote" $refspecs 2>/dev/null
       fi
     else
-      failed=1
+      prs_loaded=failed
+    fi
+  fi
+  if (( status_fd ))
+  then
+    pr_status=$(cat <&$status_fd)
+    exec {status_fd}<&-
+    if [[ $prs_loaded == failed ]]
+    then
+      :
+    elif [[ $pr_status == failed:* ]]
+    then
+      status_err=${pr_status#failed: }
+    else
+      # A PR whose head moved between the two lookups is left for next time.
+      for line in ${(f)"$(jq -r '.[] | [.number, .head, .checks, .review, (if .curated then "yes" else "no" end), .next,
+        (.baseHistory | gsub("\n"; "\u001e")), .problem // ""] | map(tostring) | join("\u001f")' <<<"$pr_status")"}
+      do
+        fields=("${(@ps:\x1f:)line}")
+        n=$fields[1]
+        [[ ${pr_heads[$n]} == $fields[2] ]] || continue
+        pr_checks[$n]=${fields[3]#-}
+        # It failed on this one, so its other answers are only what's left
+        # when no mark could be read.
+        if [[ -n $fields[8] ]]
+        then
+          status_err="#$n: $fields[8]"
+          continue
+        fi
+        pr_reviews[$n]=$fields[4] pr_nexts[$n]=$fields[6]
+        # "no" is for a PR with a mark that no longer holds, "none" for one
+        # that never had any.
+        [[ $fields[5] == yes ]] && pr_curated[$n]=yes || pr_curated[$n]=${pr_marked[$n]}
+        pr_histories[$n]=${fields[7]//$'\x1e'/$'\n'}
+      done
     fi
   fi
 
@@ -379,15 +448,15 @@ previews_table() {
   # commit subject, cwd, branch and whether that branch is one of repo's
   # (1) rather than a fork's or none (0), split on the unit separator.
   local -a records refs
+  local state
   local -A seen
-  local pid cwd port root name sha subject record branch ref
+  local pid cwd port root name subject record branch ref
   local -i listed in_repo
-  for pid in ${(f)"$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'tolower($1) ~ /node|python/ {print $2}' | sort -u)"}
+  for line in ${(f)scan}
   do
-    cwd=$(lsof -a -p $pid -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
-    # An unreadable cwd would make git fall back to $PWD, so skip the pid.
-    [[ -n $cwd ]] || continue
-    if [[ -n $repo_common_dir ]] && [[ $(previews_git_common_dir "$cwd") != "$repo_common_dir" ]]
+    fields=("${(@ps:\x1f:)line}")
+    pid=$fields[1] cwd=$fields[2]
+    if [[ -n $repo_common_dir && $fields[3] != "$repo_common_dir" ]]
     then
       continue
     fi
@@ -407,8 +476,9 @@ previews_table() {
     in_repo=1
     if [[ -z $branch && -n $sha ]]
     then
-      branch=${pr_branches[$sha]}
-      [[ -n $branch && ${pr_forks[$sha]} == fork ]] && in_repo=0
+      fields=(${=pv_lines[${open_prs[$sha]:-none}]})
+      branch=$fields[10]
+      [[ -n $branch && $fields[7] == fork ]] && in_repo=0
       if [[ -z $branch ]]
       then
         refs=(${(f)"$(git -C "$cwd" branch -a --points-at HEAD --format='%(refname)' 2>/dev/null)"})
@@ -434,22 +504,273 @@ previews_table() {
       listed=1
       [[ -n ${seen[$port]} ]] && continue
       seen[$port]=1
-      records+=("$port"$'\x1f'"$name"$'\x1f'"$sha"$'\x1f'"$subject"$'\x1f'"$cwd"$'\x1f'"$branch"$'\x1f'"$in_repo")
+      records+=("$port"$'\x1f'"${name//$'\x1f'/ }"$'\x1f'"$sha"$'\x1f'"${subject//$'\x1f'/ }"$'\x1f'"$cwd"$'\x1f'"$branch"$'\x1f'"$in_repo")
     done
   done
 
-  # For --open: the servers as records, and no table.
-  local -a table_records
-  if (( emit ))
+  # zsh extended globs against the whole path, where * also matches /, so
+  # Markdown counts only at the root (README.md, CHANGELOG.md and the
+  # like) and under docs/: a site's content/**/*.md is its app. Setting
+  # any previews.nonAppPath replaces this whole list.
+  local -a non_app
+  non_app=(${(f)"$(git config --get-all previews.nonAppPath 2>/dev/null)"})
+  (( ${#non_app} )) || non_app=(
+    '.github/*' '(README|CHANGELOG|CONTRIBUTING|LICENSE)[^/]#.md' 'docs/*'
+    '.circleci/*' '.buildkite/*' '(*/|).gitlab-ci.yml' '.travis.yml' 'azure-pipelines.yml'
+  )
+
+  # Each of repo's served branches maps to its lowest port, and that
+  # server's commit and cwd. A fork PR's branch and a
+  # detached SHA never count.
+  local -A served_shas served_branches served_branch_shas served_branch_cwds
+  for record in $records
+  do
+    fields=("${(@ps:\x1f:)record}")
+    # Outside a repo there's no commit to match a PR by.
+    [[ -n $fields[3] ]] || continue
+    (( ! ${served_shas[$fields[3]]:-0} || fields[1] < served_shas[$fields[3]] )) && served_shas[$fields[3]]=$fields[1]
+    (( fields[7] )) || continue
+    if (( ! served_branches[$fields[6]] || fields[1] < served_branches[$fields[6]] ))
+    then
+      served_branches[$fields[6]]=$fields[1]
+      served_branch_shas[$fields[6]]=$fields[3]
+      served_branch_cwds[$fields[6]]=$fields[5]
+    fi
+  done
+
+  # The open PR each of repo's served branches belongs to, and how each
+  # served commit stands to it, by "<pr>:<sha>".
+  local -A branch_prs served_ats
+  local verdict labeled body_static head_repo local_port head title file served_port served_at
+  local -i changed approved previewable version_lock package_bump worth_look
+  local -a file_fields port_args pr_rows
+  for n in $pv_numbers
+  do
+    fields=(${=pv_lines[$n]})
+    state=$fields[3] labeled=$fields[4] body_static=$fields[5]
+    changed=$fields[6] head_repo=$fields[7] local_port=$fields[8] head=$fields[9] branch=$fields[10] title=${(j: :)fields[11,-1]}
+    verdict=${pr_reviews[$n]}
+    # The server on the PR's head, else the one on its branch. A fork's
+    # head branch (often main) says nothing about a local branch of that
+    # name, so its PR matches a server only by its head SHA.
+    served_port=${served_shas[$head]} served_at=head
+    if [[ $head_repo == repo && -n ${served_branches[$branch]} ]]
+    then
+      sha=${served_branch_shas[$branch]} branch_prs[$branch]=$n
+      served_ats[$n:$sha]=$(previews_compare "${served_branch_cwds[$branch]}" "$sha" "$head" \
+        "refs/remotes/$remote/${pr_bases[$n]}" "${pr_histories[$n]}")
+      [[ -n $served_port ]] || served_port=${served_branches[$branch]} served_at=${served_ats[$n:$sha]}
+    fi
+    # Approved only by the Status line that holds for the head; the
+    # agent-reviewed label is just a copy of it. A PR is worth a local
+    # look when it's ready, or a draft whose head is approved.
+    approved=0 worth_look=0
+    [[ $verdict == approved ]] && approved=1
+    [[ $state == ready ]] || (( approved )) && worth_look=1
+
+    # Nothing to preview when the Validation section says so, or when
+    # every changed file is non-app. As a heuristic, the root
+    # package.json with one line out and one in is a version bump when a
+    # root lockfile changed by exactly the 2 lines out and 2 in that npm
+    # rewrites for one, and no root lockfile changed otherwise; then
+    # those lockfile lines are non-app too. Any other package.json or
+    # lockfile change (a dependency bump, a script, a lockfile refresh)
+    # is previewable, since it changes what's installed and run.
+    previewable=1
+    if (( ! want_previews ))
+    then
+      :
+    elif [[ $body_static == static ]]
+    then
+      previewable=0
+    elif (( changed <= 100 ))
+    then
+      previewable=0
+      version_lock=0 package_bump=0
+      for file in ${(f)pv_files[$n]}
+      do
+        file_fields=(${=file})
+        file=${(j: :)file_fields[3,-1]}
+        [[ $file == package.json ]] && (( file_fields[1] == 1 && file_fields[2] == 1 )) && package_bump=1
+        [[ $file == (package-lock.json|npm-shrinkwrap.json|yarn.lock|pnpm-lock.yaml|bun.lock|bun.lockb) ]] || continue
+        if (( file_fields[1] == 2 && file_fields[2] == 2 && version_lock >= 0 ))
+        then
+          version_lock=1
+        else
+          version_lock=-1
+        fi
+      done
+      for file in ${(f)pv_files[$n]}
+      do
+        file_fields=(${=file})
+        file=${(j: :)file_fields[3,-1]}
+        previews_non_app "$file" $non_app && continue
+        (( package_bump && version_lock == 1 )) &&
+          [[ $file == (package.json|package-lock.json|npm-shrinkwrap.json|yarn.lock|pnpm-lock.yaml|bun.lock|bun.lockb) ]] && continue
+        previewable=1
+        break
+      done
+    fi
+    # Ports are only asked for PRs the table lists.
+    [[ -z $served_port ]] && (( worth_look && previewable )) && port_args+=("$n:$local_port")
+    pr_rows+=("$n")
+    fields=(pr $n "$state" "${pr_bases[$n]}" "$branch" "$head_repo" "$head" "${pr_checks[$n]}" "$verdict" "$labeled" "${pr_curated[$n]}"
+      "${pr_nexts[$n]}" $worth_look $previewable "$served_port" "$served_at" "${title//$'\x1f'/ }")
+    pr_rows[-1]=${(pj:\x1f:)fields}
+  done
+
+  # Each previewable PR's port, from serve-prs.sh --port in this
+  # worktree, the port `serve-prs.sh <n>` here would take, each as if
+  # served alone. The Local: port goes along so it doesn't refetch the
+  # body. "-" when it would refuse (refused_why says why) or
+  # isn't installed; its error, such as a bad PORT_RULE, is shown under
+  # the section.
+  local script port_out port_err
+  local -A review_ports refused_why
+  if (( want_previews && ${#port_args} )) && script=$(previews_serve_prs)
   then
+    # Its results are "<pr> TAB <port> TAB <status>" lines; any other
+    # line is an error message.
+    port_out=$("$script" --port $port_args 2>&1)
+    for line in ${(f)port_out}
+    do
+      fields=("${(@ps:\t:)line}")
+      if (( ${#fields} != 3 ))
+      then
+        port_err+="${port_err:+ }$line"
+      elif [[ $fields[3] == (free|running) && $fields[2] == <1-> ]]
+      then
+        review_ports[$fields[1]]=$fields[2]
+      else
+        refused_why[$fields[1]]="${fields[3]#refused: }${${fields[2]:#-}:+ ($fields[2])}"
+      fi
+    done
+  elif (( want_previews && ${#port_args} ))
+  then
+    port_err="tech-lead's serve-prs.sh isn't installed, so there are no review ports"
+  fi
+
+  # Everything as \x1f rows, which jq turns into the project's JSON.
+  local pr at behind rebased name_out=${${repo#*/}:-${main_worktree:t}}
+  {
+    fields=(project "$name_out" "$repo" $prs_loaded "${port_err//$'\x1f'/ }" "${status_err//$'\x1f'/ }")
+    print -r -- "${(pj:\x1f:)fields}"
     for record in $records
     do
       fields=("${(@ps:\x1f:)record}")
-      print -r -- "run"$'\x1f'"$fields[1]"$'\x1f'"${prs[$fields[3]]:--}"
+      sha=$fields[3] cwd=$fields[5] pr=${open_prs[$sha]} at=head rebased=
+      if [[ -z $pr ]]
+      then
+        at=
+        (( fields[7] )) && pr=${branch_prs[$fields[6]]}
+        if [[ -n $pr ]]
+        then
+          # Two servers can be on one branch at different commits.
+          (( ${+served_ats[$pr:$sha]} )) || served_ats[$pr:$sha]=$(previews_compare "$cwd" "$sha" "${pr_heads[$pr]}" \
+            "refs/remotes/$remote/${pr_bases[$pr]}" "${pr_histories[$pr]}")
+          at=${served_ats[$pr:$sha]}
+        fi
+      fi
+      # yes when the head has every commit on its base's tip; empty when
+      # no remote points at repo, the base isn't on it, or no open PR.
+      if [[ -n $remote && -n $pr ]] && behind=$(git -C "$cwd" rev-list --count "$sha..$remote/${pr_bases[$pr]}" 2>/dev/null)
+      then
+        (( behind == 0 )) && rebased=yes || rebased=no
+      fi
+      fields=(server $fields[1] "$fields[2]" "$sha" "$fields[4]" "$fields[6]" $fields[7]
+        "$pr" "${merged_prs[$sha]}" "${merged_titles[${merged_prs[$sha]:-0}]}" "$rebased" "$at")
+      print -r -- "${(pj:\x1f:)fields}"
     done
-  else
-    table_records=($records)
+    for record in $pr_rows
+    do
+      fields=("${(@ps:\x1f:)record}")
+      n=$fields[2]
+      print -r -- "$record"$'\x1f'"${review_ports[$n]}"$'\x1f'"${refused_why[$n]}"
+    done
+  } | jq -cRn '
+    def text: if . == "" then null else . end;
+    def num: if . == "" then null else tonumber end;
+    def flag: . == "1";
+    [inputs | split("\u001f")] as $rows
+    | ($rows[] | select(.[0] == "project")) as $p
+    | ($p[2] | text) as $repo
+    | def pr_url: if $repo then "https://github.com/\($repo)/pull/\(.)" else null end;
+    {
+      name: ($p[1] | text), repo: $repo, prs: $p[3], portError: ($p[4] | text), statusError: ($p[5] | text),
+      servers: [$rows[] | select(.[0] == "server") | {
+        port: (.[1] | num), url: "http://localhost:\(.[1])", worktree: .[2], sha: (.[3] | text), commit: .[4],
+        branch: (if .[5] == "-" then null else .[5] end), branchInRepo: (.[6] | flag),
+        pr: (.[7] | num), at: (.[11] | text),
+        mergedPr: (if .[11] != "head" and .[8] != "" then {number: (.[8] | num), url: (.[8] | pr_url), title: .[9]} else null end),
+        rebased: ({yes: true, no: false}[.[10]])
+      }],
+      pullRequests: [$rows[] | select(.[0] == "pr") | {
+        number: (.[1] | num), url: (.[1] | pr_url), title: .[16], state: .[2], base: .[3], branch: .[4], fork: (.[5] == "fork"),
+        sha: .[6], checks: (.[7] | text), review: (.[8] | text), reviewLabel: (.[9] == "labeled"), curated: (.[10] | text), next: (.[11] | text),
+        worthLook: (.[12] | flag), previewable: (.[13] | flag),
+        server: (if .[14] == "" then null else {port: (.[14] | num), at: (.[15] | text)} end),
+        reviewPort: (.[17] | num), portRefused: (.[18] | text)
+      }]
+    }'
+}
+
+# Prints the table, header first, then the open PRs not running
+# locally, from one project's JSON (previews_data's). Takes the JSON,
+# show_pr, use_color, tty, fit, cols, main_worktree, the remote that
+# points at repo (empty for none), and whether to list the open PRs off a
+# terminal (--prs), and returns 1 when the GitHub lookup failed, after
+# printing the table without PR details.
+previews_table() {
+  emulate -L zsh
+
+  local json="$1"
+  local -i show_pr=$2 use_color=$3 tty=$4 fit=$5 cols=$6
+  local main_worktree="$7" remote="$8"
+  local -i show_previews=${9:-0} show_review=$(( tty && show_pr )) failed=0
+
+  # Empty when color is off, so the same printf serves both modes.
+  local -A c
+  if (( use_color ))
+  then
+    c=(reset $'\e[0m' bold $'\e[1m' dim $'\e[2m' uline $'\e[4m'
+       green $'\e[32m' red $'\e[1;31m' yellow $'\e[33m' cyan $'\e[36m')
   fi
+
+  # The JSON as \x1f rows. "run" is a server: port, worktree, head SHA,
+  # commit, "", branch, PR label ("-" for none), and its open PR's state,
+  # checks, next, rebased and curated. "pv" is a PR for the section
+  # below: a sort key (ready before draft), number, state, approval (2 is
+  # a label with no approval), port (0 for No preview, - for none),
+  # branch and title. "why" is a line on a port that's missing.
+  # "status" says why review, curated and next are empty.
+  local record line n status_line
+  local -a fields records pv_rows why_lines
+  for line in ${(f)"$(jq -r '
+    (.pullRequests | map({key: "\(.number)", value: .}) | from_entries) as $prs
+    | [.pullRequests[] | select(.worthLook and .server == null)] as $unserved
+    | if .prs == "failed" then ["failed"] else empty end,
+    (.servers[] | (if .at | IN("head", "ahead", "same") then $prs["\(.pr)"] else null end) as $pr
+      | ["run", .port, .worktree, .sha, .commit, "", (.branch // "-"),
+         (if $pr then "#\(.pr)" elif .mergedPr then "merged #\(.mergedPr.number)" else "-" end),
+         $pr.state, $pr.checks, $pr.next, (if $pr then .rebased else null end), $pr.curated]),
+    ($unserved[]
+      | ["pv", (if .state == "ready" then 0 else 1 end), .number, .state,
+         (if .review == null then 3 elif .review == "approved" then 1 elif .reviewLabel then 2 else 0 end),
+         (if .previewable then .reviewPort // "-" else 0 end), .branch, .title]),
+    (.portError // empty | ["why", "previews: serve-prs.sh: \(.)"]),
+    ($unserved | sort_by("\(.number)") | .[] | select(.portRefused)
+      | ["why", "previews: serve-prs.sh \(.number) refuses: \(.portRefused)"]),
+    (.statusError // empty | ["status", "previews: pr-status.sh: \(.)"])
+    | map(if . == null then "" else tostring end) | join("\u001f")' <<<"$json")"}
+  do
+    case $line in
+      failed) failed=1 ;;
+      run*) records+=("${line#run$'\x1f'}") ;;
+      pv*) pv_rows+=("${line#pv$'\x1f'}") ;;
+      status*) status_line=${line#status$'\x1f'} ;;
+      why*) why_lines+=("${line#why$'\x1f'}") ;;
+    esac
+  done
 
   # Off a terminal every column keeps a fixed width and its old order, so
   # scripts get a stable layout; the branch, added later, goes between
@@ -477,7 +798,7 @@ previews_table() {
       (( ${#fields[1]} > port_width )) && port_width=${#fields[1]}
       (( ${#fields[2]} > name_width )) && name_width=${#fields[2]}
       (( ${#fields[6]} > branch_width )) && branch_width=${#fields[6]}
-      line=${prs[$fields[3]]:--}
+      line=$fields[7]
       (( ${#line} > pr_width )) && pr_width=${#line}
       (( ${#fields[4]} > commit_width )) && commit_width=${#fields[4]}
     done
@@ -485,7 +806,7 @@ previews_table() {
     (( branch_width > 40 )) && branch_width=40
     if (( fit ))
     then
-      fixed_width=$(( name_width + 1 + branch_width + 1 + port_width + (show_pr ? pr_width + 16 : 0) + 28 * show_review ))
+      fixed_width=$(( name_width + 1 + branch_width + 1 + port_width + (show_pr ? pr_width + 16 : 0) + 30 * show_review ))
       if (( cols - fixed_width - 1 >= 18 ))
       then
         (( fixed_width + 1 + commit_width > cols )) && commit_width=$(( cols - fixed_width - 1 ))
@@ -524,18 +845,19 @@ previews_table() {
     header="$port_head $name_head"
   fi
   (( show_pr )) && header+=$(printf " %-${pr_width}s %-6s %-7s" PR STATUS CHECKS)
-  (( show_review )) && header+=' REBASED CURATED NEXT       '
+  (( show_review )) && header+=' REBASED CURATED NEXT         '
   (( show_commit )) && header+=$(printf " %-${commit_width}s" COMMIT)
   (( tty )) || header+=$(printf " %-${branch_width}s" BRANCH)
   (( show_url )) && header+=" URL"
-  (( emit )) || print -r -- "${c[bold]}$header${c[reset]}"
+  print -r -- "${c[bold]}$header${c[reset]}"
 
-  local pr key group state checks behind next url row_color row
+  local pr key group state checks next url row_color row port name subject branch rebased curated
   local port_col name_col branch_col commit_col pr_col state_col checks_col rebased_col curated_col next_col
-  for record in $table_records
+  for record in $records
   do
     fields=("${(@ps:\x1f:)record}")
-    port=$fields[1] name=$fields[2] sha=$fields[3] subject=$fields[4] cwd=$fields[5] branch=$fields[6]
+    port=$fields[1] name=$fields[2] subject=$fields[4] branch=$fields[6]
+    pr=$fields[7] state=$fields[8] checks=$fields[9] next=$fields[10] rebased=$fields[11] curated=$fields[12]
     url="http://localhost:$port"
 
     port_col=$(printf "%-${port_width}s" $port)
@@ -559,38 +881,6 @@ previews_table() {
       (( show_url )) && row+=" $url"
       printf '0 %06d %05d\t%s\n' 0 $port "$row"
       continue
-    fi
-
-    pr=${prs[$sha]:--}
-    state=${pr_states[$sha]}
-    checks=${pr_checks[$sha]}
-    # Who an open PR waits on, in lifecycle order: Agents until the
-    # latest /code-review line on its head approves; then You (local)
-    # for a draft (the user's local look, after which the lead marks it
-    # ready). A ready, approved PR waits on CI while its checks run or
-    # fail, then on You (QA) until its head is curated, and on You
-    # (merge) once it is. With no checks yet it's CI when the base branch
-    # has GitHub workflows (they haven't registered), else as if they
-    # passed. The same rule as tech-lead's pr-status.sh.
-    next=
-    if (( show_review )) && [[ $pr == \#* ]]
-    then
-      if [[ ${pr_verdicts[$sha]} != approved ]]
-      then
-        next=Agents
-      elif [[ $state == draft ]]
-      then
-        next='You (local)'
-      elif [[ $checks == (running|fail) ]]
-      then
-        next=CI
-      elif [[ $checks == pass || ${pr_workflows[$sha]} != workflows ]]
-      then
-        next='You (QA)'
-        [[ ${pr_curated[$sha]} == yes ]] && next='You (merge)'
-      else
-        next=CI
-      fi
     fi
 
     # Sort key: on a terminal, a readiness group (PRs waiting on you,
@@ -644,28 +934,22 @@ previews_table() {
       row_color=${c[dim]}
     fi
     # Yes when the head has every commit on its base's tip; blank when
-    # no remote points at repo, the base isn't on it, or the row has no
-    # open PR.
+    # that isn't known or the row has no open PR.
     rebased_col=$(printf '%-7s' "")
-    if (( show_review )) && [[ -n $remote && $pr == \#* ]] && behind=$(git -C "$cwd" rev-list --count "$sha..$remote/${pr_bases[$sha]}" 2>/dev/null)
-    then
-      if (( behind == 0 ))
-      then
-        rebased_col="${c[green]}$(printf '%-7s' Yes)${c[reset]}"
-      else
-        rebased_col="${c[red]}$(printf '%-7s' No)${c[reset]}"
-      fi
-    fi
+    case $rebased in
+      true) rebased_col="${c[green]}$(printf '%-7s' Yes)${c[reset]}" ;;
+      false) rebased_col="${c[red]}$(printf '%-7s' No)${c[reset]}" ;;
+    esac
     # Yes when a curate-commits marker names the head (the label isn't
     # needed, as in pr-status.sh); No when the markers are all for older
     # commits; "-" when it was never curated.
     curated_col=$(printf '%-7s' "")
-    case ${pr_curated[$sha]} in
+    case $curated in
       yes) curated_col="${c[green]}$(printf '%-7s' Yes)${c[reset]}" ;;
       no) curated_col="${c[red]}$(printf '%-7s' No)${c[reset]}" ;;
-      none) curated_col="${c[dim]}$(printf '%-7s' -)${c[reset]}" ;;
+      none | '') [[ $pr == '#'* ]] && curated_col="${c[dim]}$(printf '%-7s' -)${c[reset]}" ;;
     esac
-    next_col=$(printf '%-11s' "$next")
+    next_col=$(printf '%-13s' "$next")
     case $next in
       You*) next_col="${c[bold]}${c[cyan]}$next_col${c[reset]}" ;;
       CI) [[ $checks == fail ]] && next_col="${c[red]}$next_col${c[reset]}" || next_col="${c[yellow]}$next_col${c[reset]}" ;;
@@ -677,6 +961,11 @@ previews_table() {
     (( show_url )) && row+=" $url"
     printf '%d %06d %05d\t%s%s%s\n' $group $key $port "$row_color" "$row" "${row_color:+${c[reset]}}"
   done | sort -k1,1n -k2,2n -k3,3n | cut -f2-
+
+  if [[ -n $status_line ]]
+  then
+    (( tty )) && print -r -- "${c[dim]}$status_line${c[reset]}" || print -u2 -r -- "$status_line"
+  fi
 
   # Below the table: open PRs worth a local look that no listed server
   # serves (by head SHA, or by branch when the PR's head is in repo:
@@ -691,177 +980,11 @@ previews_table() {
   # unaffected.
   (( show_pr && ! failed && (tty || show_previews) )) || return failed
 
-  # zsh extended globs against the whole path, where * also matches /, so
-  # Markdown counts only at the root (README.md, CHANGELOG.md and the
-  # like) and under docs/: a site's content/**/*.md is its app. Setting
-  # any previews.nonAppPath replaces this whole list.
-  local -a non_app
-  non_app=(${(f)"$(git config --get-all previews.nonAppPath 2>/dev/null)"})
-  (( ${#non_app} )) || non_app=(
-    '.github/*' '(README|CHANGELOG|CONTRIBUTING|LICENSE)[^/]#.md' 'docs/*'
-    '.circleci/*' '.buildkite/*' '(*/|).gitlab-ci.yml' '.travis.yml' 'azure-pipelines.yml'
-  )
-
-  # Each of repo's served branches maps to its lowest port, and that
-  # server's commit and cwd, for --open. A fork PR's branch and a
-  # detached SHA never count.
-  local -A served_shas served_branches served_branch_shas served_branch_cwds
-  for record in $records
-  do
-    fields=("${(@ps:\x1f:)record}")
-    served_shas[$fields[3]]=1
-    (( fields[7] )) || continue
-    if (( ! served_branches[$fields[6]] || fields[1] < served_branches[$fields[6]] ))
-    then
-      served_branches[$fields[6]]=$fields[1]
-      served_branch_shas[$fields[6]]=$fields[3]
-      served_branch_cwds[$fields[6]]=$fields[5]
-    fi
-  done
-
-  local n verdict labeled body_static head_repo local_port head title file served_port pv_port
-  local -i changed approved previewable version_lock package_bump
-  local -a pv_rows file_fields
-  for n in $pv_numbers
-  do
-    fields=(${=pv_lines[$n]})
-    state=$fields[3] verdict=$fields[4] labeled=$fields[5] body_static=$fields[6]
-    changed=$fields[7] head_repo=$fields[8] local_port=$fields[9] head=$fields[10] branch=$fields[11] title=${(j: :)fields[12,-1]}
-    # A fork's head branch (often main) says nothing about a local branch
-    # of that name, so its PR matches a server only by its head SHA.
-    served_port=
-    [[ $head_repo == repo ]] && served_port=${served_branches[$branch]}
-    # For --open: a server on the PR's branch but not at its head is
-    # left out below, and --open opens it. Its last field is 1 when the
-    # server's commit is an ancestor of the head (an older commit), so
-    # --open says so; ahead of it or diverged, it's 0.
-    if (( emit )) && [[ -z ${served_shas[$head]} && -n $served_port ]]
-    then
-      behind=0
-      git -C "${served_branch_cwds[$branch]}" merge-base --is-ancestor "${served_branch_shas[$branch]}" "$head" 2>/dev/null && behind=1
-      print -r -- "stale"$'\x1f'"$n"$'\x1f'"$served_port"$'\x1f'"$branch"$'\x1f'"$behind"
-    fi
-    # Approved only by the Status line on the head, as NEXT and
-    # pr-status.sh read it; the agent-reviewed label is just a copy of
-    # it. A label without that line is a mismatch (2), shown but not
-    # approved.
-    approved=0
-    if [[ $verdict == approved ]]
-    then
-      approved=1
-    elif [[ $labeled == labeled ]]
-    then
-      approved=2
-    fi
-    [[ $state == ready ]] || (( approved == 1 )) || continue
-    [[ -n ${served_shas[$head]} || -n $served_port ]] && continue
-
-    # Nothing to preview when the Validation section says so, or when
-    # every changed file is non-app. As a heuristic, the root
-    # package.json with one line out and one in is a version bump when a
-    # root lockfile changed by exactly the 2 lines out and 2 in that npm
-    # rewrites for one, and no root lockfile changed otherwise; then
-    # those lockfile lines are non-app too. Any other package.json or
-    # lockfile change (a dependency bump, a script, a lockfile refresh)
-    # is previewable, since it changes what's installed and run.
-    previewable=1
-    if [[ $body_static == static ]]
-    then
-      previewable=0
-    elif (( changed <= 100 ))
-    then
-      previewable=0
-      version_lock=0 package_bump=0
-      for file in ${(f)pv_files[$n]}
-      do
-        file_fields=(${=file})
-        file=${(j: :)file_fields[3,-1]}
-        [[ $file == package.json ]] && (( file_fields[1] == 1 && file_fields[2] == 1 )) && package_bump=1
-        [[ $file == (package-lock.json|npm-shrinkwrap.json|yarn.lock|pnpm-lock.yaml|bun.lock|bun.lockb) ]] || continue
-        if (( file_fields[1] == 2 && file_fields[2] == 2 && version_lock >= 0 ))
-        then
-          version_lock=1
-        else
-          version_lock=-1
-        fi
-      done
-      for file in ${(f)pv_files[$n]}
-      do
-        file_fields=(${=file})
-        file=${(j: :)file_fields[3,-1]}
-        previews_non_app "$file" $non_app && continue
-        (( package_bump && version_lock == 1 )) &&
-          [[ $file == (package.json|package-lock.json|npm-shrinkwrap.json|yarn.lock|pnpm-lock.yaml|bun.lock|bun.lockb) ]] && continue
-        previewable=1
-        break
-      done
-    fi
-    # "0" is No preview; the port is filled in below, from serve-prs.sh.
-    pv_port=0
-    (( previewable )) && pv_port=-
-    # Ready before draft, then by number.
-    pv_rows+=("$([[ $state == ready ]] && print 0 || print 1)"$'\x1f'"$n"$'\x1f'"$state"$'\x1f'"$approved"$'\x1f'"$pv_port"$'\x1f'"$branch"$'\x1f'"$title")
-  done
   (( ${#pv_rows} )) || return failed
   pv_rows=(${(f)"$(print -rl -- $pv_rows | sort -t $'\x1f' -k1,1n -k2,2n)"})
 
-  # Each previewable PR's port, from serve-prs.sh --port in this
-  # worktree, the port `serve-prs.sh <n>` here would take, each as if
-  # served alone. The Local: port goes along so it doesn't refetch the
-  # body. "-" when it would refuse (refused_why says why, for --open) or
-  # isn't installed; its error, such as a bad PORT_RULE, is shown under
-  # the section.
-  local script port_out port_err
-  local -A review_ports refused_why
-  local -a port_args
-  for record in $pv_rows
-  do
-    fields=("${(@ps:\x1f:)record}")
-    [[ $fields[5] == - ]] || continue
-    local_port=${${(s: :)pv_lines[$fields[2]]}[9]}
-    port_args+=("$fields[2]:$local_port")
-  done
-  if (( ${#port_args} )) && script=$(previews_serve_prs)
-  then
-    # Its results are "<pr> TAB <port> TAB <status>" lines; any other
-    # line is an error message.
-    port_out=$("$script" --port $port_args 2>&1)
-    for line in ${(f)port_out}
-    do
-      fields=("${(@ps:\t:)line}")
-      if (( ${#fields} != 3 ))
-      then
-        port_err+="${port_err:+ }$line"
-      elif [[ $fields[3] == (free|running) && $fields[2] == <1-> ]]
-      then
-        review_ports[$fields[1]]=$fields[2]
-      else
-        refused_why[$fields[1]]="${fields[3]#refused: }${${fields[2]:#-}:+ ($fields[2])}"
-      fi
-    done
-  elif (( ${#port_args} ))
-  then
-    port_err="tech-lead's serve-prs.sh isn't installed, so there are no review ports"
-  fi
-  for record in $pv_rows
-  do
-    fields=("${(@ps:\x1f:)record}")
-    [[ $fields[5] == - && -n ${review_ports[$fields[2]]} ]] || continue
-    fields[5]=${review_ports[$fields[2]]}
-    pv_rows[${pv_rows[(ie)$record]}]=${(pj:\x1f:)fields}
-  done
-  if (( emit ))
-  then
-    for record in $pv_rows
-    do
-      fields=("${(@ps:\x1f:)record}")
-      print -r -- "pv"$'\x1f'"$fields[2]"$'\x1f'"$fields[5]"$'\x1f'"$fields[6]"$'\x1f'"${refused_why[$fields[2]]:-$port_err}"
-    done
-    return failed
-  fi
-
   local -i pv_pr_width=2 pv_port_width=4 pv_branch_width=6 pv_title_width=0
-  local pv_review pv_port_col pv_title_col hint_n
+  local pv_review pv_port_col pv_title_col hint_n approved pv_port title
   local -i hint_port=0
   for record in $pv_rows
   do
@@ -907,6 +1030,7 @@ previews_table() {
       case $approved in
         1) pv_review=Approved ;;
         2) pv_review=Mismatch ;;
+        3) pv_review=- ;;
         *) pv_review=No ;;
       esac
       if [[ $pv_port == - ]]
@@ -928,6 +1052,7 @@ previews_table() {
       case $approved in
         1) pv_review=approved ;;
         2) pv_review=mismatch ;;
+        3) pv_review=- ;;
         *) pv_review=no ;;
       esac
       case $pv_port in
@@ -962,12 +1087,6 @@ previews_table() {
   fi
   # Why a port is "-": serve-prs.sh's error (a bad PORT_RULE, say), or
   # what it would refuse.
-  local -a why_lines
-  [[ -n $port_err ]] && why_lines+=("previews: serve-prs.sh: $port_err")
-  for n in ${(ok)refused_why}
-  do
-    why_lines+=("previews: serve-prs.sh $n refuses: ${refused_why[$n]}")
-  done
   if (( ${#why_lines} ))
   then
     if (( tty ))
@@ -998,8 +1117,9 @@ previews_open() {
   emulate -L zsh
 
   local target=$1 repo="$3" repo_common_dir="$4" main_worktree="$5" remote="$6" kind=any
-  local -i show_pr=$2 failed=0 pr_port=0 port_port=0 port=0 stale_port=0 stale_behind=0 is_pr=0
-  local out record label pr_label port_label browser url stale_branch note pv_port="" pv_why
+  local -i show_pr=$2 failed=0 pr_port=0 port_port=0 port=0 stale_port=0 is_pr=0
+  local out record label pr_label port_label browser url stale_branch stale_at note pv_port="" pv_why
+  local json
   local -a fields
 
   case $target in
@@ -1007,7 +1127,22 @@ previews_open() {
     :*) kind=port target=${target#:} ;;
   esac
 
-  out=$(previews_table $show_pr 0 0 0 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" 0 1 1) || failed=1
+  # From the JSON, split on \x1f: "run", port, PR label ("-" for none) for
+  # each server; "stale", PR number, port, branch and "behind", "different"
+  # or "unknown" for each open PR a server on its branch may not show; then "pv", PR
+  # number, port (0 for No preview, "-" for none), branch and why there's
+  # no port, for each open PR below the table.
+  json=$(previews_data $show_pr 1 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" "$(previews_scan)") || return 1
+  out=$(jq -r '
+    if .prs == "failed" then ["failed"] else empty end,
+    (.servers[] | ["run", .port,
+      (if .at | IN("head", "ahead", "same") then "#\(.pr)" elif .mergedPr then "merged #\(.mergedPr.number)" else "-" end)]),
+    (.pullRequests[] | select(.server and (.server.at | IN("behind", "different", null)))
+      | ["stale", .number, .server.port, .branch, .server.at // "unknown"]),
+    (.portError as $error | .pullRequests[] | select(.worthLook and .server == null)
+      | ["pv", .number, (if .previewable then .reviewPort // "-" else 0 end), .branch, (.portRefused // $error // "")])
+    | map(tostring) | join("\u001f")' <<<"$json")
+  [[ $'\n'$out$'\n' == *$'\nfailed\n'* ]] && failed=1
   (( failed )) && print -u2 "previews: couldn't load PRs for $repo from gh, so only a port can be opened"
 
   for record in ${(f)out}
@@ -1027,7 +1162,7 @@ previews_open() {
         [[ $fields[2] == $target ]] && pv_port=$fields[3] pv_why=$fields[5]
         ;;
       stale)
-        [[ $fields[2] == $target ]] && stale_port=$fields[3] stale_branch=$fields[4] stale_behind=$fields[5]
+        [[ $fields[2] == $target ]] && stale_port=$fields[3] stale_branch=$fields[4] stale_at=$fields[5]
         ;;
     esac
   done
@@ -1046,8 +1181,12 @@ previews_open() {
   elif (( is_pr && stale_port ))
   then
     port=$stale_port label="#$target"
-    (( stale_behind )) &&
-      note="previews: the server on :$stale_port is on #$target's branch $stale_branch, but behind its head, so it's serving an older commit"
+    note="previews: the server on :$stale_port is on #$target's branch $stale_branch, but "
+    case $stale_at in
+      behind) note+="behind its head, so it's serving an older commit" ;;
+      different) note+="with a different change from its head" ;;
+      *) note+="its head couldn't be fetched, so it may not be the latest" ;;
+    esac
   elif (( is_pr )) && [[ $pv_port == 0 ]]
   then
     print -u2 "previews: #$target has no URL: nothing serves it, and it changes nothing a dev server shows (No preview)"
@@ -1092,6 +1231,101 @@ previews_open() {
   return 0
 }
 
+# Prints --json's output around the projects' JSON, one per line, in name
+# order. version goes up when a field is removed or changes meaning; new
+# fields don't change it.
+previews_envelope() {
+  jq -cn '{version: 1, generatedAt: (now | todate),
+    projects: ([inputs] | sort_by(.name // "" | ascii_downcase))}' <<<"$1"
+}
+
+# Works out the project $PWD is in, for the caller's repo_common_dir,
+# main_worktree, repo (unless it's already set) and remote, which it
+# assigns. Inside a repo, only its worktrees' servers are listed, and its
+# origin names the GitHub repo. REBASED uses the remote whose URL names
+# that repo, if any. All stay as they were outside a repo.
+previews_resolve() {
+  local candidate
+  repo_common_dir=$(previews_git_common_dir "$PWD") || return 0
+  main_worktree=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+  [[ -z $repo ]] && repo=$(previews_github_repo "$(git remote get-url origin 2>/dev/null)")
+  # origin first, since pr-status.sh reads that one.
+  for candidate in origin ${(f)"$(git remote 2>/dev/null)"}
+  do
+    if [[ ${(L)$(previews_github_repo "$(git remote get-url "$candidate" 2>/dev/null)")} == ${(L)repo} ]]
+    then
+      remote=$candidate
+      break
+    fi
+  done
+  return 0
+}
+
+# Prints the JSON for every project: each repo a listed server runs from
+# and each folder in the global previews.project config. A server outside
+# any repo is left out, unless one of those folders holds it. Takes show_pr.
+previews_all() {
+  emulate -L zsh
+
+  local show_pr=$1 scan line dir fd out
+  local -a fields fds
+  # Each repo's common git directory, or a folder that isn't a repo, and
+  # where to run for it.
+  local -A dirs
+  scan=$(previews_scan)
+  for line in ${(f)scan}
+  do
+    fields=("${(@ps:\x1f:)line}")
+    [[ -n $fields[3] ]] && dirs[$fields[3]]=$fields[2]
+  done
+  for dir in ${(f)"$(git config --global --type=path --get-all previews.project 2>/dev/null)"}
+  do
+    if line=$(previews_git_common_dir "$dir")
+    then
+      dirs[$line]=$dir
+    elif [[ -d $dir ]]
+    then
+      dirs[${dir:A}]=
+    else
+      print -u2 -r -- "previews: previews.project $dir isn't a folder"
+    fi
+  done
+
+  # One subshell per project, all at once: the time is mostly GitHub's.
+  for line in ${(ok)dirs}
+  do
+    exec {fd}< <(
+      repo= repo_common_dir= main_worktree= remote=
+      if [[ -z $dirs[$line] ]]
+      then
+        # Not a repo: just the servers running in it.
+        main_worktree=$line
+        out=
+        for dir in ${(f)scan}
+        do
+          fields=("${(@ps:\x1f:)dir}")
+          [[ -z $fields[3] && $fields[2]/ == "$line"/* ]] && out+=$dir$'\n'
+        done
+        scan=$out
+      else
+        cd -q "$dirs[$line]" || exit
+        previews_resolve
+        # serve-prs.sh reads its settings from the checkout it runs in.
+        [[ -d $main_worktree ]] && cd -q "$main_worktree"
+      fi
+      [[ -n $repo ]] || show_pr=0
+      previews_data $show_pr 1 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" "$scan"
+    )
+    fds+=($fd)
+  done
+  for fd in $fds
+  do
+    out+="$(cat <&$fd)"$'\n'
+    exec {fd}<&-
+  done
+  print -r -- "$out"
+}
+
 previews_list() {
   emulate -L zsh
 
@@ -1108,6 +1342,8 @@ previews_list() {
   local main_worktree=""
   local remote=""
   local open_target=""
+  local json=0
+  local all=0
 
   while (( $# ))
   do
@@ -1123,6 +1359,8 @@ previews_list() {
         ;;
       --no-pr) show_pr=0 ;;
       --prs) show_previews=1 ;;
+      --json) json=1 ;;
+      --all) all=1 ;;
       --open)
         if [[ $2 != (|\#|pr|:)<1-> ]]
         then
@@ -1168,23 +1406,36 @@ previews_list() {
     return 1
   fi
 
-  # Inside a repo, only its worktrees' servers are listed, and its origin
-  # names the GitHub repo unless -R says otherwise. REBASED uses the
-  # remote whose URL names that repo, if any.
-  local candidate
-  if repo_common_dir=$(previews_git_common_dir "$PWD")
+  if (( all && ! json ))
   then
-    main_worktree=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
-    [[ -z $repo ]] && repo=$(previews_github_repo "$(git remote get-url origin 2>/dev/null)")
-    for candidate in ${(f)"$(git remote 2>/dev/null)"}
-    do
-      if [[ ${(L)$(previews_github_repo "$(git remote get-url "$candidate" 2>/dev/null)")} == ${(L)repo} ]]
-      then
-        remote=$candidate
-        break
-      fi
-    done
+    print -u2 "previews: --all needs --json"
+    return 1
   fi
+  if (( json )) && { (( watch )) || [[ -n $open_target ]] }
+  then
+    print -u2 "previews: --json doesn't go with --open or --watch"
+    return 1
+  fi
+  if (( all )) && [[ -n $repo ]]
+  then
+    print -u2 "previews: --all and -R don't go together"
+    return 1
+  fi
+  if ! command -v jq >/dev/null
+  then
+    print -u2 "previews: jq isn't installed; brew install jq"
+    return 1
+  fi
+
+  local data
+  if (( all ))
+  then
+    data=$(previews_all $show_pr)
+    previews_envelope "$data"
+    return
+  fi
+
+  previews_resolve
   [[ -z $repo ]] && show_pr=0
 
   if [[ -n $open_target ]]
@@ -1192,11 +1443,18 @@ previews_list() {
     previews_open $open_target $show_pr "$repo" "$repo_common_dir" "$main_worktree" "$remote"
     return
   fi
+  if (( json ))
+  then
+    data=$(previews_data $show_pr 1 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" "$(previews_scan)") || return 1
+    previews_envelope "$data"
+    return
+  fi
 
   local warning="previews: couldn't load PRs for $repo from gh, so the PR columns are empty"
   if (( ! tty ))
   then
-    previews_table $show_pr $use_color 0 0 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" 1 $show_previews || print -u2 "$warning"
+    data=$(previews_data $show_pr $show_previews 0 "$repo" "$repo_common_dir" "$main_worktree" "$remote" "$(previews_scan)") || return 1
+    previews_table "$data" $show_pr $use_color 0 0 0 "$main_worktree" "$remote" $show_previews || print -u2 "$warning"
     return 0
   fi
 
@@ -1209,7 +1467,8 @@ previews_list() {
   then
     cols=${COLUMNS:-$(tput cols 2>/dev/null)}
     (( cols > 0 )) || cols=80
-    table=$(previews_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" "$remote" 1 1)
+    data=$(previews_data $show_pr 1 1 "$repo" "$repo_common_dir" "$main_worktree" "$remote" "$(previews_scan)") || return 1
+    table=$(previews_table "$data" $show_pr $use_color 1 $fit $cols "$main_worktree" "$remote" 1)
     local -i failed=$?
     (( clear )) && print -n $'\e[H\e[2J'
     print -r -- "$table"
@@ -1220,9 +1479,9 @@ previews_list() {
   # --watch redraws every interval until Ctrl-C or SIGTERM, which only
   # sets a flag (and stops the sleep or lookup), so the cursor always
   # comes back. The sleep runs in the background so a signal ends the
-  # wait at once. Base branches are fetched on the first tick and then
-  # about every 5 minutes. A failed lookup keeps the last good table and
-  # says so.
+  # wait at once. pr-status.sh fetches on every tick. When it can't run
+  # here, base branches are fetched on the first tick and then about every
+  # 5 minutes. A failed lookup keeps the last good table and says so.
   local last_table updated note dim reset line
   local -i stop=0 tick=0 do_fetch sleeper
   local -i fetch_every=$(( (300 + interval - 1) / interval ))
@@ -1238,7 +1497,8 @@ previews_list() {
       # Counted out here, since the table is built in a subshell.
       do_fetch=$(( tick % fetch_every == 0 ))
       (( tick++ ))
-      if table=$(previews_table $show_pr $use_color 1 $fit $cols "$repo" "$repo_common_dir" "$main_worktree" "$remote" $do_fetch 1 2>/dev/null)
+      if data=$(previews_data $show_pr 1 $do_fetch "$repo" "$repo_common_dir" "$main_worktree" "$remote" "$(previews_scan)" 2>/dev/null) &&
+        table=$(previews_table "$data" $show_pr $use_color 1 $fit $cols "$main_worktree" "$remote" 1 2>/dev/null)
       then
         last_table=$table
         updated=$(date +%H:%M:%S)

@@ -1,0 +1,36 @@
+name: 'Test Previews'
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/test-previews.yml'
+      - 'skills/curate-commits/same-diff.sh'
+      - 'skills/tech-lead/**'
+      - 'tests/previews/**'
+      - 'zshell/zshell.previews.zsh'
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test Previews
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install zsh
+        run: sudo apt-get update -q && sudo apt-get install -qy zsh
+
+      - name: Lint the scripts
+        run: shellcheck -x skills/tech-lead/pr-status.sh tests/previews/*.sh tests/previews/bin/*
+
+      - name: Test previews
+        run: bash tests/previews/test.sh
