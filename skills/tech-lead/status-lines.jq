@@ -37,6 +37,10 @@
 # has_needs_your_call, given the body as a string, is whether it has
 # that heading outside code fences and HTML comments.
 #
+# The review-marks workflow skips a body edit when neither body holds any
+# of the phrases read here (`approved on `, `[ ]` and so on). A new mark or
+# box format needs adding to its `relevant` input too.
+#
 # An inline code span is literal, so a `<!--` inside one doesn't open a
 # comment.
 

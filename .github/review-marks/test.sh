@@ -309,33 +309,97 @@ FAIL="labels\[\]=jordan-reviewed" case_ "a label added this run is dropped when 
 
 # --- recheck-open-prs.sh -------------------------------------------------------
 
-# One re-run fails: the other still happens, and the job fails at the end.
+# Fixtures: $RECHECK/runs-<sha>.json, each pull request's runs, newest
+# first. Pull request 1 has the head aaaa, 2 has bbbb, and so on. A
+# runs-<sha>.json.next takes the file's place after one read.
 rbin="$tmp/recheck-bin"
 mkdir -p "$rbin"
 cat >"$rbin/gh" <<'GH'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$RECHECK_CALLS"
-case "$*" in
-  *"/pulls?state=open"*) printf '1 aaaa\n2 bbbb\n' ;;
-  *"head_sha=aaaa"*) echo "11 completed" ;;
-  *"head_sha=bbbb"*) echo "22 completed" ;;
-  *"runs/11/rerun"*) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;
-  *"runs/22/rerun"*) ;;
+filter=.
+prev=""
+for arg in "$@"; do
+  [ "$prev" != --jq ] || filter=$arg
+  prev=$arg
+done
+args="$*"
+case "$args" in
+  *"/pulls?state=open"*)
+    n=0
+    for f in "$RECHECK"/runs-*.json; do
+      n=$((n + 1))
+      sha=${f##*/runs-}
+      echo "$n ${sha%.json}"
+    done
+    ;;
+  *"head_sha="*)
+    sha=${args#*head_sha=}
+    f="$RECHECK/runs-${sha%%&*}.json"
+    jq -r "$filter" "$f"
+    [ ! -f "$f.next" ] || mv "$f.next" "$f"
+    ;;
+  *"/rerun"*)
+    id=${args#*runs/}
+    id=${id%%/*}
+    echo "$id" >>"$RECHECK/reruns"
+    if [ "$id" = "${FAIL_RERUN:-}" ]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+    ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
 GH
 chmod +x "$rbin/gh"
-export RECHECK_CALLS="$tmp/recheck-calls"
-: >"$RECHECK_CALLS"
-PATH="$rbin:$PATH" REPO=jordanleven/example BASE_BRANCH=master \
-  WORKFLOW_REF=jordanleven/example/.github/workflows/review-marks.yml@refs/heads/master \
-  bash "$here/recheck-open-prs.sh" >/dev/null 2>&1
-got=$?
-if [ "$got" = 2 ] && grep -q 'runs/22/rerun' "$RECHECK_CALLS"; then
-  pass=$((pass + 1)); echo "ok   recheck: a failed re-run warns, the rest still run, then it fails"
-else
-  failed=$((failed + 1)); echo "FAIL recheck: exit $got"; sed 's/^/     | /' "$RECHECK_CALLS"
-fi
+# recheck <name> <want exit> <want re-run ids> <runs of PR 1> [<runs of PR 2>...]
+# Each run is <id>:<status>:<conclusion>[:<started>], space separated,
+# newest first; <started> defaults to the id. "A | B" is A, then B from the
+# second read on.
+recheck_runs() { # <runs>
+  jq -n --arg runs "$1" '{workflow_runs: [$runs | split(" ")[] | select(. != "") | split(":")
+    | {id: (.[0] | tonumber), status: .[1], conclusion: (if .[2] == "" then null else .[2] end),
+       run_started_at: "2026-12-12T00:00:\(.[3] // .[0])Z"}]}'
+}
+recheck() {
+  local name=$1 want=$2 want_ids=$3 out got ids runs shas=(aaaa bbbb cccc dddd) i=0
+  shift 3
+  export RECHECK="$tmp/recheck-$((pass + failed))"
+  mkdir -p "$RECHECK"
+  : >"$RECHECK/reruns"
+  for runs in "$@"; do
+    recheck_runs "${runs%%|*}" >"$RECHECK/runs-${shas[i]}.json"
+    [ "${runs#*|}" = "$runs" ] || recheck_runs "${runs#*|}" >"$RECHECK/runs-${shas[i]}.json.next"
+    i=$((i + 1))
+  done
+  out=$(PATH="$rbin:$PATH" REPO=jordanleven/example BASE_BRANCH=master RECHECK_WAIT=2 RECHECK_POLL=1 \
+    WORKFLOW_REF=jordanleven/example/.github/workflows/review-marks.yml@refs/heads/master \
+    bash "$here/recheck-open-prs.sh" 2>&1)
+  got=$?
+  ids=$(paste -sd, "$RECHECK/reruns")
+  if [ "$got" = "$want" ] && [ "$ids" = "$want_ids" ]; then
+    pass=$((pass + 1)); echo "ok   recheck: $name"
+  else
+    failed=$((failed + 1)); echo "FAIL recheck: $name: exit $got (want $want), re-ran '$ids' (want '$want_ids')"
+    printf '%s\n' "$out" | sed 's/^/     | /'
+  fi
+}
+FAIL_RERUN=11 recheck "a failed re-run warns, the rest still run, then it fails" 2 "11,22" \
+  "11:completed:success" "22:completed:success"
+recheck "a check that's already failing is left alone" 0 "22" \
+  "11:completed:failure" "22:completed:success"
+FORCED=true recheck "a forced push rechecks a failing one too" 0 "11" "11:completed:failure"
+recheck "a cancelled or timed-out run is rechecked" 0 "11,22" \
+  "11:completed:cancelled" "22:completed:timed_out"
+recheck "skipped runs are passed over for the last real one" 0 "11,21" \
+  "13:completed:skipped 12:completed:skipped 11:completed:success" \
+  "22:completed:skipped 21:completed:success 20:completed:failure"
+recheck "a skipped run doesn't hide a failing one" 0 "" "12:completed:skipped 11:completed:failure"
+recheck "no run, and only skipped runs, are left alone" 0 "" "" "21:completed:skipped"
+recheck "a queued run that then skips doesn't hide a green one" 0 "11" \
+  "12:queued: 11:completed:success | 12:completed:skipped 11:completed:success"
+recheck "a run that passes during the push is rechecked" 0 "11" \
+  "11:in_progress: | 11:completed:success"
+recheck "a run that never finishes doesn't hide a green one" 0 "11" \
+  "12:queued: 11:completed:success"
+recheck "an older run re-run by hand to green is the latest" 0 "11" \
+  "12:completed:failure 11:completed:success:50"
 
 # --- setup-review-process.sh ---------------------------------------------------
 

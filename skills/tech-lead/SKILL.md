@@ -211,9 +211,11 @@ comments don't count; nested boxes do.
 
 In a repo with the Review Marks workflow (see
 `docs/review-process.md` in this skill's repo), Reviews Complete syncs
-all three on every PR event, so you only write Status lines; a label you
-add by hand is removed if Status doesn't back it. Without the workflow,
-add and remove them yourself:
+all three whenever a commit, a Status edit or one of these labels could
+change them, so you only write Status lines; a label you add by hand is
+removed if Status doesn't back it. Marking a PR ready or editing its
+title doesn't start it; to retry it, re-run its last run. Without the
+workflow, add and remove them yourself:
 
 ```
 gh pr edit <n> --add-label <label> ||

@@ -65,7 +65,7 @@ Labels mirror the marks: `agent-reviewed`, `jordan-reviewed` and `curated`.
 
 `.github/workflows/review-marks.yml` is a reusable workflow. Each repo
 calls it from a thin caller on `pull_request_target` (and on push to the
-default branch, to recheck open PRs that fall behind). Its job, **Reviews
+default branch, to recheck the open PRs that were green). Its job, **Reviews
 Complete**:
 
 - never checks out PR code: it fetches commits into a bare repo only to
@@ -81,7 +81,34 @@ Complete**:
   future bot account) and the PR isn't from a fork;
 - passes Dependabot PRs untouched (the `exempt-authors` input).
 
-Run its tests with `bash .github/review-marks/test.sh`.
+**When it runs.** GitHub bills each job in a private repo as at least a
+minute, so both jobs use `ubuntu-slim`, the cheapest runner, and an event
+that can't change the marks skips the job, which costs nothing:
+
+| Event | Runs? |
+| --- | --- |
+| Opened, reopened, new commit, new base | Always |
+| Body edit | Only if the old or new body has a mark line or an unticked `[ ]` box anywhere |
+| Title edit | No |
+| Label added or removed | Only `agent-reviewed`, `jordan-reviewed` or `curated` |
+| Marked ready, or back to draft | No: drafts are checked the same way |
+| Push to the base | One recheck job, which re-runs each open PR's last real run unless it already failed (a forced push re-runs them all) |
+| A re-run by hand | Always |
+
+Labels the workflow sets itself start nothing: GitHub doesn't trigger
+workflows for changes made with `GITHUB_TOKEN`. A job's `if` can't pick
+out a section of the body, so once a body holds a mark or a box, every
+edit to it runs. The PR template's comments hold examples of both and
+count too, so delete them from the body.
+
+GitHub counts a skipped check as passed, so a skipped job never reports
+as Reviews Complete. It shows on the PR as skipped, under its unevaluated
+name (`inputs.relevant && 'Reviews Complete' || 'Not Needed'`), and
+Reviews Complete keeps its last result. Don't put an `if:` or a
+`concurrency:` in the caller.
+
+Run the tests with `bash .github/review-marks/test.sh`, and the filter's
+with `.github/review-marks/relevant.test.mjs` (its header says how).
 
 ## Opting a repo in
 

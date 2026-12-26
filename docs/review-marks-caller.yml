@@ -6,7 +6,8 @@ name: 'Review Marks'
 #
 # pull_request_target runs the base branch's copy of this file with a
 # writable token. The shared workflow never checks out or runs the pull
-# request's code.
+# request's code. It skips the events that can't change the marks, so
+# don't add a filter here.
 on:
   pull_request_target:
     types:
@@ -16,8 +17,6 @@ on:
       - edited
       - labeled
       - unlabeled
-      - ready_for_review
-      - converted_to_draft
   push:
     branches: [ __BASE_BRANCHES__ ]
 

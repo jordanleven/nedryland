@@ -12,7 +12,15 @@ name: 'Review Marks'
 # commits behind its base. See .github/review-marks/review-marks.sh.
 #
 # On a push to a base branch, Recheck Open PRs re-runs Reviews Complete on
-# the open pull requests into it, so none stays green while it's behind.
+# the open pull requests into it that could still be green, so none stays
+# green while it's behind.
+#
+# An event that can't change the result skips the job (see the `relevant`
+# input), since even a short run is billed as a whole minute. GitHub
+# counts a skipped check as passed, so a skipped job must never be named
+# Reviews Complete: that would turn a failing required check green. Its
+# name is an expression, which GitHub shows unevaluated on a skipped job,
+# and Reviews Complete keeps its last result.
 #
 # pull_request_target hands a writable token to any pull request. That's
 # safe here only because no job checks out or runs the pull request's
@@ -40,18 +48,69 @@ on:
           untouched.
         type: string
         default: dependabot
+      # Here rather than in the job's `if`, since the job's name and
+      # concurrency group need the same answer. It lists what is known not
+      # to matter, so an event it doesn't know runs the job:
+      # - ready_for_review and converted_to_draft: drafts are checked the
+      #   same way;
+      # - a label that isn't one of the marks;
+      # - an edit that leaves the body and the base alone (a new title);
+      # - an edit with no mark line and no unticked box in the old body or
+      #   the new one. An expression can't pick out a section, so once a
+      #   body holds either, every edit to it runs. The phrases are the
+      #   ones skills/tech-lead/status-lines.jq looks for; keep them in
+      #   step.
+      # A re-run always runs: Recheck Open PRs and people rely on it.
+      # .github/review-marks/relevant.test.mjs tests this.
+      relevant:
+        description: >-
+          Whether this event can change the marks. Leave it unset.
+        type: boolean
+        default: >-
+          ${{
+            github.event_name == 'pull_request_target' && (
+              github.run_attempt > 1 ||
+              !(
+                github.event.action == 'ready_for_review' ||
+                github.event.action == 'converted_to_draft' ||
+                (
+                  (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+                  github.event.label.name != 'agent-reviewed' &&
+                  github.event.label.name != 'jordan-reviewed' &&
+                  github.event.label.name != 'curated'
+                ) ||
+                (
+                  github.event.action == 'edited' &&
+                  !github.event.changes.base &&
+                  (
+                    !github.event.changes.body ||
+                    !(
+                      contains(format('{0} {1}', github.event.changes.body.from, github.event.pull_request.body), 'approved on ') ||
+                      contains(format('{0} {1}', github.event.changes.body.from, github.event.pull_request.body), 'changes requested on ') ||
+                      contains(format('{0} {1}', github.event.changes.body.from, github.event.pull_request.body), 'blockers on ') ||
+                      contains(format('{0} {1}', github.event.changes.body.from, github.event.pull_request.body), 'fixes checked on ') ||
+                      contains(format('{0} {1}', github.event.changes.body.from, github.event.pull_request.body), 'Jordan: OK on ') ||
+                      contains(format('{0} {1}', github.event.changes.body.from, github.event.pull_request.body), '[ ]')
+                    )
+                  )
+                )
+              )
+            )
+          }}
 
 permissions: {}
 
 jobs:
   reviews-complete:
-    name: Reviews Complete
-    if: github.event_name == 'pull_request_target'
+    # Never Reviews Complete when skipped; see the top of this file.
+    name: ${{ inputs.relevant && 'Reviews Complete' || 'Not Needed' }}
+    if: inputs.relevant
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    # A newer event decides for itself.
+    # A newer event decides for itself. One that's skipped decides nothing,
+    # so it gets a group of its own and can't cancel a real run.
     concurrency:
-      group: review-marks-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: review-marks-${{ github.repository }}-${{ inputs.relevant && github.event.pull_request.number || github.run_id }}
       cancel-in-progress: true
     # Labels and comments on a pull request take pull-requests access;
     # contents: read lets the bare fetch work on a private repo.
@@ -107,5 +166,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BASE_BRANCH: ${{ github.ref_name }}
+          FORCED: ${{ github.event.forced }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
         run: bash nedryland/.github/review-marks/recheck-open-prs.sh

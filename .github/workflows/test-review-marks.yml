@@ -44,3 +44,10 @@ jobs:
 
       - name: Run the test harness
         run: bash .github/review-marks/test.sh
+
+      # GitHub's own expression evaluator, so the filter is tested as
+      # Actions reads it.
+      - name: Test which events run the job
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts --prefix "$RUNNER_TEMP/expressions" @actions/expressions@0.3.62
+          EXPRESSIONS_DIR="$RUNNER_TEMP/expressions" node .github/review-marks/relevant.test.mjs
