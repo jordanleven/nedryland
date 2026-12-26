@@ -47,7 +47,7 @@ jobs:
   reviews-complete:
     name: Reviews Complete
     if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     # A newer event decides for itself.
     concurrency:
@@ -85,7 +85,7 @@ jobs:
   recheck-open-prs:
     name: Recheck Open PRs
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       actions: write
