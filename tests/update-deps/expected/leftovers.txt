@@ -1,0 +1,21 @@
+2 known vulnerabilities in 2 packages, the worst high. There may be more: not every check ran in full.
+
+Checks
+  ok       Advisory details: looked up 0
+  NOT RUN  audit of uv.lock: this script has no audit for it
+  ok       bundle-audit (Gemfile.lock): 1 advisory
+  ok       Dependabot's update runs: the last scheduled ones passed, or there are none
+  ok       GitHub alerts: 1 open
+  ok       Open pull requests: 1 change a lockfile
+
+To fix: no open pull request covers these
+  1. HIGH  rake
+       ships; direct; in Gemfile.lock
+       13.0.0 -> ?: look up the fixed version, which GitHub didn't give
+       high  GHSA-aaaa-bbbb-cc71  Something bad (alert #71)
+
+An open pull request fixes these
+  1. HIGH  rack
+       may ship (the lockfile doesn't say); pulled in by another package; in Gemfile.lock
+       2.0.1 -> 2.0.6
+       high  CVE-2020-0002  XSS (found by bundle-audit, not GitHub; fixed by #31)

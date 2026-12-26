@@ -1,0 +1,44 @@
+7 known vulnerabilities in 6 packages, the worst critical. There may be more: not every check ran in full.
+
+Checks
+  ok       Advisory details: looked up 0
+  NOT RUN  audit of packages/old/package.json: it has no committed lockfile
+  NOT RUN  audit of tools/composer.json: it has no committed lockfile
+  ok       bundle-audit (Gemfile.lock): 1 advisory
+  ok       composer audit (composer.lock): 0 advisories
+  ok       Dependabot's update runs: the last scheduled ones passed, or there are none
+  ok       GitHub alerts: 5 open
+  ok       npm audit (package-lock.json): 0 advisories
+  ok       Open pull requests: 2 change a lockfile
+  PARTIAL  pip-audit (api/Pipfile.lock): 1 advisory, but it can't look up django, which the lockfile gives no version
+  ok       pnpm audit (pnpm/pnpm-lock.yaml): 0 advisories
+  ok       yarn audit (yarn/yarn.lock): 0 advisories
+
+To fix: no open pull request covers these
+  1. CRITICAL  fence
+       ships; direct; in package-lock.json
+       1.4.0 -> 1.4.1: refresh the lockfile: every range already allows it; no fix yet for GHSA-aaaa-bbbb-cc65
+       critical  GHSA-aaaa-bbbb-cc64  Something bad (alert #64)
+       low  GHSA-aaaa-bbbb-cc65  Something bad (alert #65)
+  2. HIGH  axios
+       ships; direct; in pnpm/pnpm-lock.yaml
+       1.0.0 -> 1.1.0: update it
+       high  GHSA-aaaa-bbbb-cc62  Something bad (alert #62)
+  3. HIGH  django
+       ships; pulled in by another package; in api/Pipfile.lock
+       unknown version -> 2.2.28: the version isn't pinned, so check it's at least 2.2.28
+       high  GHSA-aaaa-bbbb-cc63  Something bad (alert #63)
+  4. HIGH  map
+       ships; direct; in yarn/yarn.lock
+       1.0.0 -> 1.2.0: update it
+       high  GHSA-aaaa-bbbb-cc61  Something bad (alert #61)
+  5. HIGH  rack
+       may ship (the lockfile doesn't say); pulled in by another package; in Gemfile.lock
+       5.2.3 -> 5.2.4.3: update it
+       high  CVE-2020-0001  XSS (found by bundle-audit, not GitHub)
+
+An open pull request fixes these
+  1. UNKNOWN  urllib3
+       ships; can't tell whether it's direct; in api/Pipfile.lock
+       1.26.4 -> 1.26.18
+       unknown  PYSEC-2023-192  Slow (found by pip-audit, not GitHub; fixed by #22)

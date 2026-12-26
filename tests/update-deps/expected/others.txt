@@ -1,0 +1,47 @@
+8 known vulnerabilities in 8 packages, the worst high. There may be more: not every check ran in full.
+
+Checks
+  NOT RUN  Advisory details: gh-GHSA-aaaa-bbbb-cc42: no fixture
+  ok       bundle-audit (Gemfile.lock): 1 advisory
+  ok       Dependabot's update runs: the last scheduled ones passed, or there are none
+  ok       GitHub alerts: 2 open
+  ok       govulncheck (go.mod): 2 advisories
+  ok       Open pull requests: 0 change a lockfile
+  ok       pip-audit (api/Pipfile.lock): 1 advisory
+  ok       pip-audit (jobs/requirements.txt): 1 advisory
+  ok       pnpm audit (pnpm/pnpm-lock.yaml): 1 advisory
+  ok       yarn audit (yarn/yarn.lock): 1 advisory
+
+To fix: no open pull request covers these
+  1. HIGH  actions/checkout
+       ships; direct; in .github/workflows/ci.yml
+       installed version unknown; fixed in 4.0.0
+       high  GHSA-aaaa-bbbb-cc41  Something bad (alert #41)
+  2. UNKNOWN  golang.org/x/text
+       may ship (the lockfile doesn't say); direct; in go.mod
+       v0.3.0 -> v0.3.7: update it
+       unknown  GO-2021-0113  Out-of-bounds read (found by govulncheck, not GitHub)
+  3. UNKNOWN  jinja2
+       may ship (the lockfile doesn't say); can't tell whether it's direct; in jobs/requirements.txt
+       installed version unknown; fixed in 2.11.3
+       unknown  GHSA-aaaa-bbbb-cc42  Slow (found by pip-audit, not GitHub)
+  4. UNKNOWN  stdlib
+       may ship (the lockfile doesn't say); can't tell whether it's direct; in go.mod
+       v1.23.3 -> v1.23.5: update Go itself. This is this computer's Go, so check what builds the project
+       unknown  GO-2025-0001   (found by govulncheck, not GitHub)
+  5. MEDIUM  @park/lint
+       may ship (the lockfile doesn't say); direct; in yarn/yarn.lock
+       2.0.0 -> 2.0.1: update it
+       medium  GHSA-aaaa-bbbb-cc43  Something bad (found by yarn audit, not GitHub)
+  6. MEDIUM  fence
+       ships; direct; in pnpm/pnpm-lock.yaml
+       1.4.0 -> 1.4.1: update it
+       medium  GHSA-aaaa-bbbb-cc44  Something bad (found by pnpm audit, not GitHub)
+  7. MEDIUM  jinja2
+       ships; pulled in by another package; in api/Pipfile.lock
+       2.11.2 -> 2.11.3: update it
+       medium  GHSA-aaaa-bbbb-cc42  Something bad (alert #42)
+  8. MEDIUM  rack
+       may ship (the lockfile doesn't say); pulled in by another package; in Gemfile.lock
+       2.0.1 -> 2.0.6: update it
+       medium  CVE-2018-16471  XSS (found by bundle-audit, not GitHub)

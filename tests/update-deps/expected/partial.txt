@@ -1,0 +1,38 @@
+4 known vulnerabilities in 4 packages, the worst critical. There may be more: not every check ran in full.
+
+Checks
+  ok       Advisory details: looked up 0
+  NOT RUN  audit of requirements-dev.txt: this script has no audit for it
+  NOT RUN  audit of tools/poetry.lock: this script has no audit for it
+  ok       bundle-audit (Gemfile.lock): 0 advisories
+  ok       Dependabot's update runs: the last scheduled ones passed, or there are none
+  ok       GitHub alerts: 6 open
+  ok       govulncheck (go.mod): 0 advisories
+  ok       npm audit (package-lock.json): 2 advisories
+  ok       Open pull requests: 0 change a lockfile
+  PARTIAL  pip-audit (jobs/requirements.txt): 1 advisory, but it skipped park-tools: Dependency not found on PyPI
+
+To fix: no open pull request covers these
+  1. CRITICAL  django
+       ships; pulled in by another package; in jobs/requirements.txt
+       unknown version -> 2.2.28: the version isn't pinned, so check it's at least 2.2.28
+       critical  GHSA-aaaa-bbbb-cc51  Something bad (alert #51)
+  2. HIGH  minimatch
+       development only; pulled in by test-kit; in package-lock.json
+       3.1.2 -> 3.1.4: refresh the lockfile: every range already allows it
+       9.0.3 -> 9.0.7: refresh the lockfile: every range already allows it
+       high  GHSA-aaaa-bbbb-cc57  Slow (found by npm audit, not GitHub)
+  3. HIGH  sqlparse
+       ships; pulled in by another package; in jobs/requirements.txt
+       installed version unknown; fixed in 0.5.0
+       high  GHSA-aaaa-bbbb-cc52  Something bad (alert #52)
+  4. UNKNOWN  urllib3
+       may ship (the lockfile doesn't say); can't tell whether it's direct; in jobs/requirements.txt
+       1.26.4 -> 1.26.5: update it
+       unknown  PYSEC-2021-108  Slow (found by pip-audit, not GitHub)
+
+Fixed in this checkout (GitHub closes these alerts only once this is on the default branch)
+  golang.org/x/net  high  GHSA-aaaa-bbbb-cc53  alert #53
+  golang.org/x/text  high  GHSA-aaaa-bbbb-cc54  alert #54
+  nokogiri  high  GHSA-aaaa-bbbb-cc55  alert #55
+  pillow  high  GHSA-aaaa-bbbb-cc56  alert #56

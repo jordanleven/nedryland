@@ -1,0 +1,6 @@
+Found no vulnerabilities to fix, but that isn't an all-clear: not every check ran in full.
+
+Checks
+  ok       Dependabot's update runs: the last scheduled ones passed, or there are none
+  ok       GitHub alerts: 0 open
+  NOT RUN  Package audit: found no lockfile this script knows

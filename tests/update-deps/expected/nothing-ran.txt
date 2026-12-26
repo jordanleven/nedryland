@@ -1,0 +1,11 @@
+Found no vulnerabilities to fix, but that isn't an all-clear: not every check ran in full.
+
+Checks
+  NOT RUN  audit of site/composer.json: it has no committed lockfile
+  NOT RUN  bundle-audit (Gemfile.lock): bundle-audit isn't installed
+  NOT RUN  Dependabot's update runs: Resource not accessible by personal access token
+  NOT RUN  GitHub alerts: Dependabot alerts are disabled for this repository.
+  NOT RUN  npm audit (package-lock.json): request to https://registry.npmjs.org failed
+  NOT RUN  pnpm audit (pnpm/pnpm-lock.yaml): its output was cut off
+  NOT RUN  tools/package-lock.json: couldn't read it, so what's installed is unknown
+  NOT RUN  yarn audit (yarn/yarn.lock): exited with 0 and no result

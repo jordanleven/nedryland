@@ -1,0 +1,34 @@
+name: 'Test Update Deps'
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/test-update-deps.yml'
+      - 'skills/update-deps/**'
+      - 'tests/update-deps/**'
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test Update Deps
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Lint the scripts
+        run: shellcheck skills/update-deps/*.sh tests/update-deps/test.sh tests/update-deps/bin/*
+
+      - name: Test the vulnerability report
+        run: bash tests/update-deps/test.sh
+
+      - name: Test the version rules
+        run: node --test tests/update-deps/ranges.test.mjs

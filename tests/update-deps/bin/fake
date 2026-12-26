@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Stands in for gh and every audit tool, under each one's name. It answers
+# with $FAKE_WORLD/<tool>.out, and fails with <tool>.err when there is one.
+# gh's answers are gh-<call>.out and .err. A `hang` in place of an answer
+# sleeps for longer than the test's timeout.
+set -euo pipefail
+name=$(basename "$0")
+if [ "$name" = gh ]; then
+  # Reading is all vulns.sh may do.
+  case " $* " in
+    *' -X '* | *' --method '* | *' -f '* | *' -F '* | *' --input '*) echo "gh: not a read: $*" >>"$FAKE_WORLD/writes"; exit 1 ;;
+  esac
+  case "$*" in
+    *dependabot/alerts*) name=gh-alerts ;;
+    *workflows/*/runs*) name=gh-runs ;;
+    *actions/workflows*) name=gh-workflows ;;
+    'pr list'*) name=gh-prs ;;
+    'repo view'*) echo '{"defaultBranchRef": {"name": "main"}}'; exit ;;
+    'api advisories/'*) name=gh-${2#advisories/} ;;
+    *) echo "gh: unexpected call: $*" >>"$FAKE_WORLD/writes"; exit 1 ;;
+  esac
+fi
+file="$FAKE_WORLD/$name"
+[ ! -e "$file.hang" ] || sleep 20
+[ ! -e "$file.out" ] || cat "$file.out"
+if [ -e "$file.err" ]; then cat "$file.err" >&2; exit 1; fi
+[ -e "$file.out" ] || { echo "$name: no fixture" >&2; exit 1; }

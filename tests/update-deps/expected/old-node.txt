@@ -1,0 +1,6 @@
+No known vulnerabilities. Every check ran.
+
+Checks
+  ok       Dependabot's update runs: the last scheduled ones passed, or there are none
+  ok       GitHub alerts: 0 open
+  ok       npm audit (package-lock.json): 0 advisories
