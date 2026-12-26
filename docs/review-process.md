@@ -59,6 +59,36 @@ used, since it ignores whitespace and position. The curated mark holds across a 
 same commits, replayed), but not a reshaped history.
 `skills/curate-commits/same-diff.sh` implements both rules.
 
+**Stacked PRs.** When a PR's base is force-pushed, or the PR moves to
+another base, X no longer shares the old base's commits with the new one,
+and its diff would seem to include them. So X is measured from the latest
+commit it shares with the base, or with any tip the PR's base had by the
+time X was pushed. H is always measured from the base as it is now, since
+that's what merging it adds. What follows from that:
+
+| What happened | Do the marks hold? |
+| --- | --- |
+| The base was curated or restacked, and the PR rebased onto it | Yes, if its own change is the same |
+| The base merged, and the PR was retargeted and rebased onto the new base | Yes, if its own change is the same |
+| The base was rewritten or replaced, and the PR isn't rebased yet | No, until it is |
+| The branch gained a commit | No |
+| A commit fell out of the base and is now part of the PR | No, even if the head never changed |
+| Part of the approved change reached the base after X, then left it | No: rebase and review again |
+| GitHub can't name or serve one of the old tips | No, whatever the head: open a new PR for the branch |
+
+The old tips and their times come from GitHub's own record: the PR's
+timeline says whether its base was ever rewritten or changed, and the
+repository's activity log says what each base held. They're never guessed
+from the shape of the history or from commit dates, which whoever pushes
+controls. Status lines don't change.
+
+Two things to know. Commits that were in the base before X was pushed
+count as the base's even if it had already dropped them, so a PR reviewed
+before its restack keeps its marks after it. And the record starts when
+the PR opens, so a base rewritten before that isn't seen. To take a
+dropped base's commits into the PR on purpose, give them new SHAs (`git
+rebase --force-rebase`), then have the PR reviewed again.
+
 Labels mirror the marks: `agent-reviewed`, `jordan-reviewed` and `curated`.
 
 ## Reviews Complete
@@ -92,7 +122,7 @@ that can't change the marks skips the job, which costs nothing:
 | Title edit | No |
 | Label added or removed | Only `agent-reviewed`, `jordan-reviewed` or `curated` |
 | Marked ready, or back to draft | No: drafts are checked the same way |
-| Push to the base | One recheck job, which re-runs each open PR's last real run unless it already failed (a forced push re-runs them all) |
+| Push to a base the caller lists | One recheck job, which re-runs each open PR's last real run unless it already failed (a forced push re-runs them all) |
 | A re-run by hand | Always |
 
 Labels the workflow sets itself start nothing: GitHub doesn't trigger
@@ -100,6 +130,11 @@ workflows for changes made with `GITHUB_TOKEN`. A job's `if` can't pick
 out a section of the body, so once a body holds a mark or a box, every
 edit to it runs. The PR template's comments hold examples of both and
 count too, so delete them from the body.
+
+A push to a branch the caller doesn't list, such as another PR's, starts
+no recheck. A PR stacked on that branch keeps its last result until its
+own next event, so re-run its Reviews Complete by hand before merging it
+into such a branch.
 
 GitHub counts a skipped check as passed, so a skipped job never reports
 as Reviews Complete. It shows on the PR as skipped, under its unevaluated

@@ -34,9 +34,12 @@
 #                    commit whose history H keeps (same commits, rebased).
 # A line "holds" for H under the same-diff rule in
 # skills/curate-commits/same-diff.sh: same tree, or the same change
-# against the base. Lines are read by skills/tech-lead/status-lines.jq
-# (under `## Status`, outside code fences and HTML comments), and count
-# only in a body last edited (or written) by a trusted user.
+# against the base. When the base was rewritten or replaced, the line's
+# commit is measured from the base it was built on, which GitHub's record
+# of the base names; if that can't be read, no mark holds. Lines are
+# read by skills/tech-lead/status-lines.jq (under `## Status`, outside code
+# fences and HTML comments), and count only in a body last edited (or
+# written) by a trusted user.
 #
 # Open questions: each unticked `- [ ] <question>` box under the body's
 # `## Needs your call` section (read by status-lines.jq too, by the same
@@ -216,6 +219,22 @@ base_ref=refs/remotes/origin/base
 fetch "+refs/heads/$base_branch:$base_ref" "+$head:refs/review/head" ||
   die "Could not fetch $base_branch and the head $head"
 
+# What the base was before it was rewritten or replaced, if it was.
+base_history=$(sd_base_history "$REPO" "$PR_NUMBER" fetch) ||
+  die "Could not read the history of #$PR_NUMBER's base"
+base_note=""
+if sd_history_lost "$base_history"; then
+  base_note="An old commit of this pull request's base can't be read, so no mark can hold. Open a new pull request for the branch."
+else
+  rc=0
+  sd_needs_restack "$base_ref" "$head" "$base_history" || rc=$?
+  case "$rc" in
+    0) base_note="The head holds commits its base once had and has dropped, so no mark can hold. Rebase only this pull request's own commits onto $base_branch, and marks for the same change hold again. To keep the dropped commits in it, give them new SHAs (git rebase --force-rebase) and have it reviewed again." ;;
+    1) ;;
+    *) die "git failed comparing the head with its old base" ;;
+  esac
+fi
+
 # Resolve a Status SHA (7 to 40 hex) to a fetched commit in $full, or
 # leave $full empty when it can't be checked. API errors other than "no
 # such commit" fail closed. Sets a global rather than printing, so die()
@@ -261,7 +280,7 @@ holds_for_head() {
   done <<<"$diff_cache"
   # 2 means git failed (or timed out), not "different": fail closed.
   local rc=0
-  sd_same_diff "$base_ref" "$full" "$head" || rc=$?
+  sd_same_diff "$base_ref" "$full" "$head" "$base_history" || rc=$?
   case "$rc" in
     0) answer=yes ;;
     1) answer=no ;;
@@ -328,7 +347,7 @@ while :; do
     resolve_sha "$marked"
     if [ -n "$full" ]; then
       rc=0
-      sd_same_history "$base_ref" "$full" "$head" || rc=$?
+      sd_same_history "$base_ref" "$full" "$head" "$base_history" || rc=$?
       case "$rc" in
         0)
           curated=true
@@ -384,6 +403,10 @@ echo "$report"
 summary '```'
 summary "$report"
 summary '```'
+if [ -n "$base_note" ]; then
+  echo "::warning::$base_note"
+  summary "$(md_literal "$base_note")"
+fi
 
 if [ "$open_count" != 0 ]; then
   echo "Needs your call has $open_count open question(s):"

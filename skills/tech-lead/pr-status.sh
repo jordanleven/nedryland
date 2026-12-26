@@ -22,7 +22,9 @@
 # A line holds for the head under the same-diff rule
 # (../curate-commits/same-diff.sh): the same tree, or the same change
 # against the base, so a rebase or a squash keeps it and any edit to the
-# change drops it. Status lines are read by status-lines.jq: only under
+# change drops it. When the PR's base was rewritten or replaced, the line's
+# commit is measured from the base it was built on, as GitHub recorded it.
+# Status lines are read by status-lines.jq: only under
 # `## Status`, outside fenced code and HTML comments.
 #
 # It fetches each PR's base and head (`refs/pull/<n>/head`) from origin,
@@ -37,7 +39,8 @@
 #                  is `changes requested` or `blockers`
 #   You (look)     agent-approved, no OK from the user for this diff yet
 #   Lead (curate)  the user OK'd this diff; agents curate and push, no ask
-#   Lead (rebase)  curated, but behind its base
+#   Lead (rebase)  curated, but behind its base; or approved, but still on
+#                  commits its base has dropped, so no mark can hold yet
 #   Lead (ready)   curated and up to date, still a draft: `gh pr ready`
 #   CI             ready, checks running or failing, or none registered on
 #                  a base branch that has .github/workflows
@@ -87,6 +90,7 @@ base_has_workflows() {
 }
 
 me=$(gh api user --jq .login)
+repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 # Whose body edits count: TRUSTED_USERS (space separated), else the gh user.
 trusted=${TRUSTED_USERS:-$me}
 is_trusted() {
@@ -192,7 +196,27 @@ gh pr list --state open --limit 1000 \
       echo "warning: could not fetch #$number or $base from origin" >&2
     base_ref="refs/remotes/origin/$base"
 
-    agent=0 jordan=0 curated=0 reviewed=0 unparsed=0 last=""
+    # What the base was before it was rewritten or replaced, if it was.
+    restack=0
+    if ! base_history=$(sd_base_history "$repo" "$number" fetch); then
+      base_history=lost
+      flag="$flag  <- could not read its base's history, so no mark holds"
+    elif sd_history_lost "$base_history"; then
+      flag="$flag  <- an old commit of its base can't be read, so no mark holds: open a new PR"
+    else
+      rc=0
+      sd_needs_restack "$base_ref" "$head" "$base_history" || rc=$?
+      case "$rc" in
+        0)
+          restack=1
+          flag="$flag  <- holds commits its base has dropped: rebase only its own onto $base"
+          ;;
+        1) ;;
+        *) flag="$flag  <- git failed comparing its old base" ;;
+      esac
+    fi
+
+    agent=0 jordan=0 curated=0 reviewed=0 unparsed=0 last="" verdict_now=""
     for item in $marks; do
       kind=${item%%:*}
       rest=${item#*:}
@@ -200,12 +224,13 @@ gh pr list --state open --limit 1000 \
       sha=${rest#*:}
       case "$kind" in
         unparsed) unparsed=$((unparsed + 1)); continue ;;
-        review) reviewed=1 ;;
+        review) reviewed=1 verdict_now=$verdict ;;
+        lead) verdict_now=$verdict ;;
       esac
       resolve_sha "$sha"
       [ -n "$full" ] || continue
       rc=0
-      sd_same_diff "$base_ref" "$full" "$head" || rc=$?
+      sd_same_diff "$base_ref" "$full" "$head" "$base_history" || rc=$?
       if [ "$rc" = 2 ]; then
         flag="$flag  <- git failed comparing ${full:0:7}"
         continue
@@ -225,7 +250,7 @@ gh pr list --state open --limit 1000 \
       resolve_sha "$marked"
       if [ -n "$full" ]; then
         rc=0
-        sd_same_history "$base_ref" "$full" "$head" || rc=$?
+        sd_same_history "$base_ref" "$full" "$head" "$base_history" || rc=$?
         case "$rc" in
           0) curated=1 ;;
           2) flag="$flag  <- git failed comparing the curated ${full:0:7}" ;;
@@ -238,7 +263,10 @@ gh pr list --state open --limit 1000 \
     if [ "$checks" = "pass" ] || { [ "$checks" = "-" ] && ! base_has_workflows "$base"; }; then
       green=1
     fi
-    if [ "$agent" = 0 ]; then
+    if [ "$restack" = 1 ] && [ "$reviewed" = 1 ] &&
+      { [ "$verdict_now" = approved ] || [ "$verdict_now" = checked ]; }; then
+      next="Lead (rebase)"
+    elif [ "$agent" = 0 ]; then
       next="Agents"
     elif [ "$jordan" = 0 ]; then
       next="You (look)"

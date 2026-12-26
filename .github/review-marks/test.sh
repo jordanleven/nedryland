@@ -80,7 +80,9 @@ bin="$tmp/bin"
 mkdir -p "$bin"
 cat >"$bin/gh" <<'GH'
 #!/usr/bin/env bash
-# Fixtures: $MOCK/pr.json, $MOCK/comments.json. Calls go to $MOCK/calls.
+# Fixtures: $MOCK/pr.json, $MOCK/comments.json, $MOCK/timeline.json and
+# $MOCK/activity.json (whose entries name their ref). Calls go to
+# $MOCK/calls.
 # $MOCK/fail names an endpoint pattern that answers HTTP 502.
 printf '%s\n' "$*" >>"$MOCK/calls"
 if [ -f "$MOCK/fail" ] && printf '%s' "$*" | grep -q "$(cat "$MOCK/fail")"; then
@@ -88,13 +90,28 @@ if [ -f "$MOCK/fail" ] && printf '%s' "$*" | grep -q "$(cat "$MOCK/fail")"; then
   exit 1
 fi
 args="$*"
+filter=.
+ref=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" != --jq ] || filter=$arg
+  case "$arg" in ref=*) ref=${arg#ref=} ;; esac
+  prev=$arg
+done
 case "$args" in
+  "api graphql"*timelineItems*) jq -r "$filter" "$MOCK/timeline.json" ;;
   "api graphql"*) cat "$MOCK/pr.json" ;;
+  *"/activity"*)
+    # A page holds 100 entries, newest first.
+    case "$args" in *--paginate*) page='.' ;; *) page='.[:100]' ;; esac
+    jq --arg ref "$ref" "map(select(.ref == \$ref)) | $page" "$MOCK/activity.json"
+    ;;
+  "repo view "*) echo jordanleven/example ;;
   "api --paginate repos/"*"/comments"*) cat "$MOCK/comments.json" ;;
   "api repos/"*"/commits/"*)
     sha=${args#*commits/}
     sha=${sha%% *}
-    if full=$(git --git-dir="$ORIGIN" rev-parse -q --verify "$sha^{commit}"); then
+    if full=$(FAIL_GIT='' git --git-dir="$ORIGIN" rev-parse -q --verify "$sha^{commit}"); then
       echo "$full"
     else
       echo "gh: No commit found for SHA: $sha (HTTP 422)" >&2
@@ -138,7 +155,9 @@ has() { # <text> <string>
 }
 has_line() { has $'\n'"$1"$'\n' $'\n'"$2"$'\n'; } # <text> <string>
 
-# Set WANT_OUT to a string the script's output must hold.
+# Set WANT_OUT to a string the script's output must hold, BASE to the base
+# branch (default: master), and TIMELINE and ACTIVITY to JSON arrays of the
+# pull request's base events and the repository's pushes (default: none).
 # case <name> <head> <body> <comments-json> <labels-csv> <expected exit> <expected label calls> [author] [editor]
 case_() {
   local name=$1 head=$2 body=$3 comments=$4 labels=$5 want_exit=$6 want_labels=$7
@@ -148,15 +167,16 @@ case_() {
   : >"$MOCK/labels"
   [ -n "${FAIL:-}" ] && printf '%s' "$FAIL" >"$MOCK/fail"
   jq -n --arg body "$body" --arg head "$head" --arg labels "$labels" \
-    --arg author "$author" --arg editor "$editor" '
+    --arg author "$author" --arg editor "$editor" --arg base "${BASE:-master}" '
     {data: {repository: {pullRequest: {
       state: "OPEN", isDraft: false, body: $body, headRefOid: $head,
-      baseRefName: "master", author: {login: $author},
+      baseRefName: $base, author: {login: $author},
       editor: (if $editor == "" then null else {login: $editor} end),
       headRepository: {nameWithOwner: "jordanleven/example"},
       labels: {nodes: ($labels | split(",") | map(select(. != "")) | map({name: .}))}
     }}}}' >"$MOCK/pr.json"
   printf '%s' "$comments" >"$MOCK/comments.json"
+  mock_history "${BASE:-master}" "${TIMELINE:-[]}" "${ACTIVITY:-[]}"
   local out got_exit got_labels
   local path=$PATH
   [ -z "${FAIL_GIT:-}" ] || path="$gitbin:$PATH"
@@ -178,6 +198,12 @@ case_() {
     echo "FAIL $name: exit $got_exit (want $want_exit), labels '$got_labels' (want '$want_labels')$want_out"
     printf '%s\n' "$out" | sed 's/^/     | /'
   fi
+}
+
+mock_history() { # <base> <timeline> <activity>
+  jq -n --arg base "$1" --argjson nodes "$2" '{data: {repository: {pullRequest: {
+    createdAt: "2026-12-12T08:00:00Z", baseRefName: $base, headRefName: "feat/head", timelineItems: {nodes: $nodes, pageInfo: {hasNextPage: false}}}}}}' >"$MOCK/timeline.json"
+  printf '%s' "$3" >"$MOCK/activity.json"
 }
 
 status() { # lines...
@@ -315,6 +341,154 @@ FAIL_GIT="diff --raw" case_ "a git failure comparing commits fails closed" "$x_r
 FAIL="labels\[\]=jordan-reviewed" case_ "a label added this run is dropped when a later call fails" "$x_rebased" \
   "$(status "- /code-review: approved on $x_rebased" "- Jordan: OK on $x_rebased (Orca item 1)")" \
   "$(marker "$x_rebased")" "" 2 "add agent-reviewed,remove agent-reviewed"
+
+# --- Stacked pull requests ------------------------------------------------------
+
+# Two commits on the base's branch, and the pull request's one on top.
+g checkout -q -b s-old "$m2"
+commit base.txt "one" "feat: Start the base" >/dev/null
+t_old=$(commit base.txt "two" "feat: Finish the base")
+g checkout -q -b s-x
+s_x=$(commit stack.txt "stacked" "feat: Stack a change")
+onto() { # <branch> <start> <commit>... : replays commits on <start>
+  local branch=$1 start=$2
+  shift 2
+  g checkout -q -b "$branch" "$start"
+  g cherry-pick "$@" >/dev/null 2>&1
+  g rev-parse HEAD
+}
+# The base curated: the same content in one commit.
+g checkout -q -b s-curated "$m2"
+t_cur=$(commit base.txt "two" "feat: Add the base")
+s_cur=$(onto s-cur-head "$t_cur" "$s_x")
+s_cur_more=$(commit more.txt "more" "feat: Add more")
+# The base restacked with a real change, twice.
+g checkout -q -b s-changed "$m2"
+t_new=$(commit base.txt "three" "feat: Change the base")
+s_new=$(onto s-new-head "$t_new" "$s_x")
+g checkout -q -b s-changed-again "$m2"
+t_new2=$(commit base.txt "four" "feat: Change the base again")
+s_new2=$(onto s-new2-head "$t_new2" "$s_x")
+# The base merged by rebase into another branch, which moved on.
+g checkout -q -b s-trunk "$m2"
+commit trunk.txt "trunk" "chore: Move trunk" >/dev/null
+trunk=$(commit base.txt "two" "feat: Add the base")
+s_trunk=$(onto s-trunk-head "$trunk" "$s_x")
+# An extra commit below the approved one, on the base's branch.
+g checkout -q -b s-extra "$t_old"
+t_extra=$(commit extra.txt "extra" "feat: Slip this in")
+s_extra=$(onto s-extra-head "$t_extra" "$s_x")
+s_extra_new=$(onto s-extra-new-head "$t_new" "$t_extra" "$s_x")
+s_extra_trunk=$(onto s-extra-trunk-head "$trunk" "$t_extra" "$s_x")
+# The new base merged into the branch, instead of a rebase.
+g checkout -q -b s-merged-head "$s_x"
+g merge -q -X theirs --no-edit "$trunk" >/dev/null
+s_merged=$(g rev-parse HEAD)
+# The base reset to where the extra commit isn't.
+g branch s-reset "$t_old"
+g push -q "$origin" s-old s-x s-curated s-cur-head s-changed s-new-head s-changed-again s-new2-head \
+  s-trunk s-trunk-head s-extra s-extra-head s-extra-new-head s-extra-trunk-head s-merged-head s-reset
+
+# The pull request opened at 08:00, and its approved commit was pushed at
+# $HEAD_AT (default: 08:30).
+none=0000000000000000000000000000000000000000
+push_() { # <type> <time> <before> <after> [branch]
+  jq -cn --arg type "$1" --arg at "2026-12-12T$2Z" --arg before "$3" --arg after "$4" --arg ref "refs/heads/${5:-feat/base}" \
+    '{activity_type: $type, timestamp: $at, before: $before, after: $after, ref: $ref}'
+}
+event() { # <type> <time> [<fields>]
+  jq -cn --arg type "$1" --arg at "2026-12-12T$2Z" --argjson more "${3:-null}" '{__typename: $type, createdAt: $at} + $more'
+}
+forced() { event BaseRefForcePushedEvent "$1" "$(jq -cn --arg sha "$2" '{beforeCommit: (if $sha == "" then null else {oid: $sha} end)}')"; }
+retargeted() { event AutomaticBaseChangeSucceededEvent "$1" "{\"oldBase\": \"$2\"}"; }
+moved() { event BaseRefChangedEvent "$1" "{\"previousRefName\": \"$2\"}"; }
+list() { [ $# = 0 ] || printf '%s\n' "$@" | jq -cs .; }
+stack_case() { # <name> <base> <approved> <head> <want exit> <want labels> <events> <pushes, oldest first>
+  local log
+  log=$(jq -cn --argjson log "${8:-[]}" --argjson head "$(push_ push "${HEAD_AT:-08:30:00}" "$none" "$3" feat/head)" '$log + [$head] | reverse')
+  BASE=$2 TIMELINE=${7:-[]} ACTIVITY=$log case_ "stack: $1" "$4" \
+    "$(status "- /code-review: approved on $3" "- Jordan: OK on $3 (Orca item 1)")" "$(marker "$3")" "" "$5" "$6"
+}
+# The base's branch: created at <first>, then force-pushed to each later one,
+# at 10:00, 11:00 and so on. The events and pushes go in $ev and $log.
+rewrite() { # <branch> <first> <next>...
+  local branch=$1 was=$2 hour=10
+  shift 2
+  ev="" log=$(push_ branch_creation 07:00:00 "$none" "$was" "$branch")
+  while [ $# -gt 0 ]; do
+    ev="$ev$(forced "$hour:00:01" "$was")"$'\n'
+    log="$log"$'\n'"$(push_ force_push "$hour:00:00" "$was" "$1" "$branch")"
+    was=$1
+    hour=$((hour + 1))
+    shift
+  done
+  ev=$(list "$ev") log=$(list "$log")
+}
+
+rewrite s-curated "$t_old" "$t_cur"
+stack_case "base curated, same change" s-curated "$s_x" "$s_cur" 0 "$all3" "$ev" "$log"
+stack_case "the branch gains a commit" s-curated "$s_x" "$s_cur_more" 1 "" "$ev" "$log"
+WANT_OUT="has dropped, so no mark can hold" \
+  stack_case "base rewritten, not restacked yet" s-curated "$s_x" "$s_x" 1 "" "$ev" "$log"
+HEAD_AT=10:30:00 stack_case "marks from a head pushed after the rewrite, still on the old base" \
+  s-curated "$s_x" "$s_cur" 0 "$all3" "$ev" "$log"
+FAIL="timelineItems" stack_case "an API error reading the base's history fails closed" s-curated "$s_x" "$s_cur" 2 "" "$ev" "$log"
+FAIL="/activity" stack_case "an API error reading the base's pushes fails closed" s-curated "$s_x" "$s_cur" 2 "" "$ev" "$log"
+FAIL_GIT="$t_old" stack_case "an old base that fails to fetch is an error, not lost" s-curated "$s_x" "$s_cur" 2 "" "$ev" "$log"
+
+rewrite s-changed "$t_old" "$t_new"
+stack_case "base restacked with real changes, same change" s-changed "$s_x" "$s_new" 0 "$all3" "$ev" "$log"
+stack_case "an extra commit the approval did cover" s-changed "$s_extra" "$s_extra_new" 0 "$all3" "$ev" "$log"
+stack_case "an extra commit added below the change" s-changed "$s_x" "$s_extra_new" 1 "" "$ev" "$log"
+stack_case "part of the approved change dropped" s-changed "$s_extra" "$s_new" 1 "" "$ev" "$log"
+rewrite s-changed-again "$t_old" "$t_new" "$t_new2"
+stack_case "base rewritten twice" s-changed-again "$s_x" "$s_new2" 0 "$all3" "$ev" "$log"
+HEAD_AT=10:30:00 stack_case "marks from between two rewrites" s-changed-again "$s_new" "$s_new2" 0 "$all3" "$ev" "$log"
+
+rewrite s-changed "$t_extra" "$t_new"
+stack_case "an extra commit carried through a restack" s-changed "$s_extra" "$s_extra_new" 1 "" "$ev" "$log"
+rewrite s-reset "$t_extra" "$t_old"
+stack_case "an extra commit dropped from the base, same head" s-reset "$s_extra" "$s_extra" 1 "" "$ev" "$log"
+stack_case "an extra commit dropped from the base while closed" s-reset "$s_extra" "$s_extra" 1 "" \
+  "$(list "$(event ClosedEvent 09:30:00)")" "$log"
+# The base gets the approved change's first commit after the approval, then
+# loses it again.
+brief=$(list "$(push_ branch_creation 07:00:00 "$none" "$t_old" s-reset)" "$(push_ push 09:00:00 "$t_old" "$t_extra" s-reset)" \
+  "$(push_ force_push 10:00:00 "$t_extra" "$t_old" s-reset)")
+stack_case "part of the approved change passes through the base" s-reset "$s_extra" "$s_x" 1 "" "$ev" "$brief"
+stack_case "part of the approved change lands in the base for good" s-extra "$s_extra" "$s_extra" 0 "$all3" \
+  "$(list "$(event ClosedEvent 09:30:00)")" \
+  "$(list "$(push_ branch_creation 07:00:00 "$none" "$t_old" s-extra)" "$(push_ push 09:00:00 "$t_old" "$t_extra" s-extra)")"
+
+on_trunk=$(push_ branch_creation 07:00:00 "$none" "$trunk" s-trunk)
+created=$(push_ branch_creation 07:00:00 "$none" "$t_old")
+ev=$(list "$(retargeted 12:00:00 feat/base)")
+log=$(list "$on_trunk" "$created" "$(push_ branch_deletion 12:00:01 "$t_old" "$none")")
+stack_case "base merged and retargeted" s-trunk "$s_x" "$s_trunk" 0 "$all3" "$ev" "$log"
+stack_case "retargeted before the base merged" master "$s_x" "$s_x" 1 "" "$ev" \
+  "$(list "$(push_ branch_creation 07:00:00 "$none" "$m2" master)" "$created")"
+WANT_OUT="has dropped, so no mark can hold" \
+  stack_case "the new base merged in, on top of the old one" s-trunk "$s_merged" "$s_merged" 1 "" "$ev" "$log"
+ev=$(list "$(moved 12:00:00 feat/base)")
+stack_case "the old base is pushed right after the retarget" s-trunk "$s_x" "$s_trunk" 0 "$all3" "$ev" \
+  "$(list "$on_trunk" "$created" "$(push_ force_push 12:00:05 "$t_old" "$s_x")")"
+stack_case "an extra commit dropped from the old base after the retarget" s-trunk "$s_extra" "$s_extra_trunk" 1 "" "$ev" \
+  "$(list "$on_trunk" "$(push_ branch_creation 07:00:00 "$none" "$t_extra")" "$(push_ force_push 15:00:00 "$t_extra" "$t_old")")"
+stack_case "the old base has pages of later pushes" s-trunk "$s_x" "$s_trunk" 0 "$all3" "$ev" \
+  "$(jq -cn --argjson trunk "$on_trunk" --argjson old "$created" --argjson new "$(push_ push 15:00:00 "$t_old" "$t_extra")" \
+    '[$trunk, $old] + [range(120) | $new]')"
+stack_case "retargeted onto the base it's stacked on" s-old "$s_x" "$s_x" 0 "$all3" "$(list "$(moved 08:10:00 master)")" \
+  "$(list "$(push_ branch_creation 07:00:00 "$none" "$m2" master)" "$(push_ branch_creation 07:00:00 "$none" "$t_old" s-old)")"
+
+WANT_OUT="can't be read" stack_case "no record of the old base" s-trunk "$s_x" "$s_trunk" 1 "" \
+  "$(list "$(moved 12:00:00 feat/base)")" "$(list "$(push_ branch_creation 07:00:00 "$none" "$trunk" s-trunk)")"
+rewrite s-curated "$t_old" "$t_cur"
+WANT_OUT="can't be read" stack_case "GitHub no longer names the old base" s-curated "$s_x" "$s_cur" 1 "" \
+  "$(list "$(forced 10:00:01 "")")" "$log"
+rewrite s-curated "$t_old" "$lost" "$t_cur"
+WANT_OUT="can't be read" stack_case "GitHub no longer serves an old base" s-curated "$s_x" "$s_cur" 1 "" "$ev" "$log"
+stack_case "a rewrite missing from the pushes still counts" s-curated "$s_extra" "$s_cur" 1 "" \
+  "$(list "$(forced 10:00:01 "$t_extra")")" "$(list "$(push_ branch_creation 07:00:00 "$none" "$t_cur" s-curated)")"
 
 # --- recheck-open-prs.sh -------------------------------------------------------
 
@@ -577,8 +751,43 @@ check_sd "added fix doesn't match" 1 master "$x" "$x_fix"
 check_sd "squash matches by diff" 0 master "$x_fix" "$x_squash"
 check_sd "squash isn't the same history" 1 --history master "$x_fix" "$x_squash"
 check_sd "rebase is the same history" 0 --history master "$x_fix" "$x_fix_rebased"
+check_sd "a restack matches with the old base named" 0 --old-base "$t_old" s-curated "$s_x" "$s_cur"
+check_sd "a restack is the same history with the old base named" 0 --history --old-base "$t_old" s-curated "$s_x" "$s_cur"
+check_sd "a restack doesn't match without the old base" 1 s-curated "$s_x" "$s_cur"
+check_sd "an old base that isn't there matches nothing" 1 --old-base deadbeefdeadbeef master "$x" "$x"
+g remote add origin "file://$origin"
+export MOCK="$tmp/mock-pr"
+mkdir -p "$MOCK"
+rewrite s-curated "$t_old" "$t_cur"
+mock_history s-curated "$ev" "$(printf '%s' "$log" | jq -c reverse)"
+check_sd "--pr finds the old base" 0 --pr 7 s-curated "$s_x" "$s_cur"
+mock_history s-curated "$(list "$(forced 10:00:01 "")")" "$(printf '%s' "$log" | jq -c reverse)"
+check_sd "--pr with an old base GitHub no longer names" 1 --pr 7 s-curated "$s_x" "$s_cur"
+printf 'timelineItems' >"$MOCK/fail"
+check_sd "--pr with an API error" 2 --pr 7 s-curated "$s_x" "$s_cur"
 check_sd "unknown commit doesn't match" 1 master deadbeefdeadbeef "$x"
 check_sd "usage error" 2 master "$x"
+
+# A lost tip is found at the start of a history longer than a pipe holds,
+# and only as a whole line.
+history_check() { # <name> <want exit> <history>
+  local got=0
+  # shellcheck source=/dev/null # skills/curate-commits/same-diff.sh
+  (. "$sd" && sd_history_lost "$3") || got=$?
+  if [ "$got" = "$2" ]; then pass=$((pass + 1)); echo "ok   same-diff: $1"
+  else failed=$((failed + 1)); echo "FAIL same-diff: $1: exit $got (want $2)"; fi
+}
+long=$(awk -v sha="$x" 'BEGIN { for (i = 0; i < 4000; i++) print "head 1797123205 " sha }')
+history_check "a lost tip at the start of a long history" 0 "lost"$'\n'"$long"
+history_check "a lost tip at the end of a long history" 0 "$long"$'\n'"lost"
+history_check "a long history with nothing lost" 1 "$long"
+history_check "lost as part of a line doesn't count" 1 "head 1 lost"$'\n'"lost 1"$'\n'"lostlost"
+# Passed in the shell, since Linux limits the length of one argument.
+# shellcheck source=/dev/null # skills/curate-commits/same-diff.sh
+(cd "$w" && . "$sd" && sd_same_diff master "$x" "$x" "lost"$'\n'"$long")
+got=$?
+if [ "$got" = 1 ]; then pass=$((pass + 1)); echo "ok   same-diff: a long history with a lost tip holds nothing"
+else failed=$((failed + 1)); echo "FAIL same-diff: a long history with a lost tip holds nothing: exit $got (want 1)"; fi
 
 # Re-indenting a changed line is a change (patch-id would ignore it).
 g checkout -q -b reindent "$x"

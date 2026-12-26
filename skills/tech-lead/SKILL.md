@@ -129,8 +129,8 @@ marks on its own. Several PRs may be in flight at once, in any order.
       - that it works in a detached worktree, so it passes `--branch
         <branch>` to `lease.sh` and `mark-curated.sh`;
       - to rebase onto the freshly fetched base and curate, then check
-        `same-diff.sh origin/<base> <old head> HEAD` before pushing. If
-        the diff changed (a conflict, say), it stops and reports instead
+        `same-diff.sh --pr <pr> origin/<base> <old head> HEAD` before
+        pushing. If the diff changed (a conflict, say), it stops and reports instead
         of pushing: the PR goes back to step 2 or 3;
       - to sign commits where the repo requires it.
       Stop writing approval lines for curated heads: the same-diff rule
@@ -179,8 +179,9 @@ Before the review, the line is `- /code-review: pending`. A mark on X
 holds for head H when their diffs against the base are the same,
 whitespace and position included: the same tree from the same merge base,
 or the same diff text. `~/.claude/skills/curate-commits/same-diff.sh
-<base> <X> <H>` answers it (exit 0 when it holds, 1 when it doesn't, 2
-when git failed). The curated mark is the
+--pr <pr> <base> <X> <H>` answers it (exit 0 when it holds, 1 when it
+doesn't, 2 when git or GitHub failed). `--pr` finds the commits the PR's
+base has dropped, so a stacked PR keeps its marks across a restack. The curated mark is the
 curate-commits marker comment, and holds across a plain rebase of the same
 commits (`same-diff.sh --history`). So after a curate or a rebase you
 write nothing new; after a fix you do (step 2).
@@ -255,7 +256,7 @@ agent approval on its head, and ask what to do.
   fetched `origin/<main>` with `git rebase --onto origin/<main> <old
   lower tip> <branch>` (so the lower PR's pre-squash commits and the
   restacker's merge commits aren't replayed), check the diff with
-  `same-diff.sh`, then curate it (step 5).
+  `same-diff.sh --pr <pr>`, then curate it (step 5).
 
 **Failing CI.**
 - An agent reads the logs (`gh run view <id> --log-failed`) and finds the
@@ -295,7 +296,9 @@ and NEXT: who it's waiting on. Then the PRs merged today.
 - `You (look)`: agent-approved, no OK for this diff: the next look batch
   (step 3).
 - `Lead (curate)`: OK'd, not curated: have it curated (step 5).
-- `Lead (rebase)`: curated but behind: have it rebased (step 6).
+- `Lead (rebase)`: curated but behind: have it rebased (step 6). Or
+  approved, but holding commits its base has dropped: have only its own
+  commits rebased onto the base, and its marks hold again.
 - `Lead (ready)`: curated, up to date, still a draft: `gh pr ready`
   (step 6).
 - `CI`: ready, checks running or failing (step 6).
